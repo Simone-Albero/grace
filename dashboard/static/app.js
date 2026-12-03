@@ -989,9 +989,10 @@ const DEFINITION = {
     "class is the minority where it lies, as rows under a wrong label, or a true minority, would be",
   majority_overlap: "against a rival class, its rival share is τ or more beyond the error of sampling, and it has no " +
     "minority_overlap against it: its class is the majority where it lies, but the rival is no stray",
-  single_feature_cut: "one column alone separates it from its rival class (the most frequent class of its rows' " +
-    "nearest rival rows): under τ of that class's rows fall inside its central values on the column (those of all " +
-    "its rows but τ), beyond the error of sampling",
+  single_feature_cut: "against a rival class, at least one half of its rows, beyond the error of sampling, are set " +
+    "apart from their nearest rival row of that class by one column, the same for them all: that column carries at " +
+    "least half of their squared distance to it. A model can tell the two classes by it there, though it need not; " +
+    "whether it is an artefact or a legitimate signal takes the provenance or the domain",
   low_variability: "it lies in a branch of its class's tree that holds at least τ of the class's CSV rows and is no " +
     "more spread than the typical leaf (the median over the classes of each class's median leaf): many rows in " +
     "the room of a few, near copies of one flow",
@@ -1005,10 +1006,13 @@ const TERMS = {
   "rival class": "another class holding the nearest row of another class to one of the cell's rows; the leaves " +
     "that hold those rows are its rival leaves",
   "rival share": "the share of a cell's rows whose nearest row in the whole dataset (itself left out) is of a " +
-    "rival class; a row as near a rival row as its own nearest counts one half",
+    "rival class, nearer than its nearest own row (a row as near both is tied, not confused)",
   undecided: "a measure within the error of sampling of its threshold, at the run's confidence: the cell neither has " +
     "nor lacks the defect, and it never splits a cell from its neighbours",
   "clear ratio": "the share of the CSV rows with none of the defects",
+  "same flow": "a copy equal to another copy of its row on every provenance column too (addresses, ports, time): " +
+    "the same flow written again, not a distinct flow that looks alike; read on the copies of the rows read with " +
+    "every provenance column known, and by no verdict",
 };
 
 /** Which rows of the CSV have each defect: those of the cells with it. */
@@ -1118,7 +1122,8 @@ function why(r, missingOf) {
     minority_overlap: () => `inside ${r.minority_overlap_with.join(", ")} (highest rival share ${interval(r)})`,
     majority_overlap: () => `confused with ${r.majority_overlap_with.join(", ")} (highest ${interval(r)})`,
     single_feature_cut: () => [colName(r.cut_columns[0]?.[0] ?? "?"),
-      ` alone separates it from ${r.cut_class} (${pct(r.cut_share)} of its rows inside)`],
+      ` alone sets ${pct(r.cut_share)} of its rows apart from the rows of ${r.cut_class} next to them` +
+      (r.single_feature_cut_with.length > 1 ? ` (against ${r.single_feature_cut_with.join(", ")})` : "")],
     low_variability: () => `in ${pct(r.low_variability_share)} of its class, spread ` +
       `${dec(r.low_variability_ratio, 2)} times the typical leaf`,
   };
@@ -1213,7 +1218,10 @@ async function drawDetail() {
   fill("qr-detail-title", `Cell ${row.region} · ${row.class}`, close);
   fill("qr-detail-head",
     `${num(row.all_read)} CSV rows (${num(row.all_rows)} distinct, ${num(row.n_rows)} read) · `,
-    flagged(`${pct(row.duplicates_share)} copies`, row.defects.includes("duplicates")), " · ",
+    flagged(`${pct(row.duplicates_share)} copies`, row.defects.includes("duplicates")),
+    row.flow_n > 0 ? h("span", { title: `${num(row.flow_copies)} of ${num(row.flow_n)} copies of the rows read ` +
+      "repeat another copy on every provenance column too (glossary: same flow)" },
+      ` (${pct(row.flow_copies / row.flow_n)} the same flow)`) : "", " · ",
     row.defects.length ? chips(row.defects) : "no defect");
   $("qr-all").open = false;
   fill("qr-evidence", h("p", { class: "note" }, "loading…"));
@@ -1243,7 +1251,7 @@ async function drawDetail() {
     label_conflict: () => evidence("label_conflict", conflicts(d, row)),
     minority_overlap: () => evidence("minority_overlap", featureDeltas(profile, label.slice(0, RIVAL_COLUMNS))),
     majority_overlap: () => evidence("majority_overlap", featureDeltas(profile, overlap.slice(0, RIVAL_COLUMNS))),
-    single_feature_cut: () => evidence("single_feature_cut", cutTable(row, tau)),
+    single_feature_cut: () => evidence("single_feature_cut", cutTable(row)),
     low_variability: () => evidence("low_variability", branchTable(row, last.quality.stats, tau)),
   };
   fill("qr-evidence", row.defects.map((x) => parts[x]()).filter(Boolean));
@@ -1303,18 +1311,18 @@ function branchTable(row, stats, tau) {
 }
 
 /**
- * The columns that alone separate the cell from its rival class: the share of that class's rows inside the cell's
- * values on each, the lowest first (those under one half), the lowest with its interval.
+ * The columns that alone set the cell's rows apart from their nearest rival rows of its strongest shortcut's class:
+ * on each, the share of its rows whose distance to their nearest rival row of that class the column carries, the
+ * highest first, the highest with its interval.
  * @param {object} row its quality_regions row
- * @param {number} tau
  */
-function cutTable(row, tau) {
+function cutTable(row) {
   const lines = row.cut_columns.map(([column, share], i) => [colName(column), i === 0
     ? `${dec(share, 3)} (${dec(row.cut_low, 3)}–${dec(row.cut_high, 3)})` : dec(share, 3)]);
   return h("div", {},
-    h("p", { class: "note" }, `against ${row.cut_class}: the share of its rows inside this cell's central values ` +
-      `(all its rows but τ), under τ = ${tau}`),
-    h("div", { class: "table-wrap" }, table(["column", `rows of ${row.cut_class} inside`], lines)));
+    h("p", { class: "note" }, `against ${row.cut_class}: the share of this cell's rows whose distance to their ` +
+      `nearest rival row of ${row.cut_class} one column carries (at least half of it), against one half`),
+    h("div", { class: "table-wrap" }, table(["column", "rows set apart by it"], lines)));
 }
 
 /** "YYYY-MM-DD HH:MM:SS → HH:MM:SS", the day written once when both times fall on it. */

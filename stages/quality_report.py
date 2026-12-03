@@ -14,17 +14,24 @@ import polars as pl
 from src import db
 from src.config import DatasetConfig
 from src.data import DUPLICATES, KINDS, LABEL
-from src.provenance import KEYS, TIME, concentration, key_coincidence, time_nearness
+from src.provenance import (
+    KEYS,
+    TIME,
+    concentration,
+    key_coincidence,
+    same_flow,
+    time_nearness,
+)
 from src.quality import (
     DEFECTS,
     branch_spread,
-    column_values,
-    cut_shares,
+    distance_parts,
+    dominant_columns,
     invalid_values,
     nearest_rivals,
-    node_intervals,
     node_sums,
     rival_shares,
+    shortcut_rows,
 )
 from src.report import COUNTS, judge
 from stages.paths import (
@@ -62,21 +69,21 @@ def run(cfg: DatasetConfig, conn: sqlite3.Connection, run_id: int) -> None:
     that nothing downstream searches it again) -> quality.rival_shares: per cell and class of the nearest rival rows
     of its rows read (a rival class), its rival cells and the share of
     its rows read confused with it -> per node of the cut, on its rows
-    read, quality.branch_spread, its rival class (the most frequent
-    class of their nearest rival rows, ties to the lower code) and, per
-    original column (quality.column_values of its point columns),
-    quality.cut_shares on quality.node_intervals at q.tau (its central
-    values, all its rows read but tau) against the rows read of the
-    rival class -> quality.invalid_values of the rows read -> the
+    read, quality.branch_spread -> quality.distance_parts and
+    quality.dominant_columns of every row read and its nearest rival row
+    (read or not: the points of every row), the original columns of
+    paths.prepared_columns, and quality.shortcut_rows per cell ->
+    quality.invalid_values of the rows
+    read -> the
     rows read in a conflict group, and the classes of their groups;
     with cfg.provenance, on provenance.parquet (every row of the CSV,
     with the row of the data file it is a copy of; "run clean again"
     when they disagree), per key provenance.key_coincidence and, with a
     time, provenance.time_nearness, each with the nearest rival row and,
-    the control, the nearest own row of the rows read -> src.report.judge
+    the control, the nearest own row of the rows read, and
+    provenance.same_flow of the rows read -> src.report.judge
     at q.tau and q.confidence, where every verdict is read (tau enters
-    the measures only through the cells, sized on it, and the central
-    values of the cut) -> with
+    the measures only through the cells, sized on it) -> with
     cfg.provenance, provenance.concentration of each key over all the
     CSV rows of each region.
 
@@ -85,14 +92,23 @@ def run(cfg: DatasetConfig, conn: sqlite3.Connection, run_id: int) -> None:
       class, rival_class, rival_cells and rival_regions (JSON lists: its
       rival cells of that class and their regions), rival_share (the
       share of the cell's rows read whose nearest row in the dataset is
-      of the rival class, a tie one half).
+      of the rival class, nearer than their nearest own row) and
+      tie_share (the share of them whose nearest rival row, of that
+      class, is as near as their nearest own row: evidence, read by no
+      verdict).
+    - quality_shortcuts: one row per cell, rival class and column with
+      a part of a distance: cell, region, class, rival_class, column,
+      n_rows (the cell's rows read whose nearest rival row is of the
+      rival class and whose squared distance to it the column carries,
+      at least half of it) and distance (over the cell's rows read
+      whose nearest rival row is of the rival class, the sum of the
+      parts of their squared distances to it the column carries, in
+      rows: divided by its sum over the columns, the mean part of the
+      column. It ranks the columns by what sets the cell apart from the
+      class, and decides no verdict).
     - quality_branches: node, class, parent, cell as in
       cell_tree.parquet, then n_rows and n_read of the rows read below
-      the node, variance of them, cut_class (its rival class, null for
-      none), cut_share (the least share over the columns of the rows
-      read of the cut class inside the node's central values), n_cut_rows (the
-      rows read of the cut class) and cut_columns (JSON list of [column,
-      share] of the columns under one half, the lowest first).
+      the node, variance of them.
     - quality_cells: cell, region, class, then of its rows read n_rows,
       n_read, n_duplicates (n_read - n_rows), conflict_rows,
       conflict_read, conflict_with (the classes of the groups of its
@@ -102,9 +118,12 @@ def run(cfg: DatasetConfig, conn: sqlite3.Connection, run_id: int) -> None:
       cfg.provenance, per configured key of provenance.KEYS <key>_same,
       <key>_own and <key>_chance (the sums over its rows read of
       provenance.key_coincidence) and <key>_n (its rows read summed,
-      known for the row and both neighbours), and with a time time_near,
-      time_near_own and time_n (the same of provenance.time_nearness).
-      Measures only: the verdicts are the regions'.
+      known for the row and both neighbours), with a time time_near,
+      time_near_own and time_n (the same of provenance.time_nearness),
+      and flow_copies and flow_n (provenance.same_flow summed over its
+      rows read: the copies that are the same flow written again, of the
+      copies with every provenance column known). Measures only: the
+      verdicts are the regions'.
     - quality_regions: src.report.judge's, and with cfg.provenance per
       key <key>_n_values, <key>_top and <key>_top_share
       (provenance.concentration over all its CSV rows).
@@ -131,11 +150,17 @@ def run(cfg: DatasetConfig, conn: sqlite3.Connection, run_id: int) -> None:
     points, labels = read_points(cfg)
     if len(cell) != len(labels) or not np.array_equal(cell_class[cell], labels):
         raise ValueError("the cells were cut on other data: run cells again")
-    rival_row, confused, own_row = nearest_rivals(points, labels, read)
+    rival_row, confused, tied, own_row = nearest_rivals(points, labels, read)
     pl.DataFrame(
-        {"row": read, "rival_row": rival_row, "confused": confused, "own_row": own_row}
+        {
+            "row": read,
+            "rival_row": rival_row,
+            "confused": confused,
+            "tied": tied,
+            "own_row": own_row,
+        }
     ).write_parquet(rivals_file(cfg))
-    rivals = rival_shares(cell, read, rival_row, confused, cell_class)
+    rivals = rival_shares(cell, read, rival_row, confused, tied, cell_class)
     print(
         f"[quality_report] nearest rows of {len(read)} rows read among "
         f"{len(cell)} found: {len(rivals)} cells against a rival class",
@@ -143,10 +168,34 @@ def run(cfg: DatasetConfig, conn: sqlite3.Connection, run_id: int) -> None:
     )
     n_read = np.bincount(cell[read], weights=weights[read], minlength=m)
     X = np.asarray(points[read], dtype=np.float64)
-    branches = _branches(
-        cfg, tree, X, labels, read, cell, n_read, rival_row, classes, q.tau
+    branches = _branches(tree, X, read, cell, n_read)
+    names = prepared_columns(cfg)
+    columns = list(dict.fromkeys(names))
+    owner = np.array([columns.index(name) for name in names], dtype=np.int64)
+    has = rival_row >= 0
+    column = np.full(len(read), -1, dtype=np.int64)
+    parts = np.zeros((len(read), len(columns)))
+    R = np.asarray(points[rival_row[has]], dtype=np.float64)
+    column[has] = dominant_columns(X[has], R, owner)
+    parts[has] = distance_parts(X[has], R, owner)
+    del X, R
+    shortcuts = [
+        {
+            "cell": c,
+            "class": classes[cell_class[c]],
+            "rival_class": classes[k],
+            "column": columns[j],
+            "n_rows": n,
+            "distance": d,
+        }
+        for c, k, j, n, d in shortcut_rows(cell, read, rival_row, column, parts, labels)
+    ]
+    del parts
+    print(
+        f"[quality_report] {int((column >= 0).sum())} of {len(read)} rows read "
+        f"apart from their nearest rival row by one column",
+        flush=True,
     )
-    del X
 
     features = read_rows(cfg, read).drop(DUPLICATES, LABEL)
     unparsable = read_unparsable(cfg)
@@ -174,7 +223,9 @@ def run(cfg: DatasetConfig, conn: sqlite3.Connection, run_id: int) -> None:
         _cell_row(c, cell_class, classes, counts, conflict_with, measured[c])
         for c in range(m)
     ]
-    judged = judge(cell_rows, rival_rows, branches, classes, q.tau, q.confidence)
+    judged = judge(
+        cell_rows, rival_rows, shortcuts, branches, classes, q.tau, q.confidence
+    )
     region = np.array([row["region"] for row in judged.cells], dtype=np.int64)
     regions = judged.regions
     if has_provenance:
@@ -188,6 +239,7 @@ def run(cfg: DatasetConfig, conn: sqlite3.Connection, run_id: int) -> None:
         flush=True,
     )
     db.log_table(conn, run_id, "quality_rivals", judged.rivals)
+    db.log_table(conn, run_id, "quality_shortcuts", judged.shortcuts)
     db.log_table(conn, run_id, "quality_branches", branches.to_dicts())
     db.log_table(conn, run_id, "quality_cells", judged.cells)
     db.log_table(conn, run_id, "quality_regions", regions)
@@ -232,83 +284,30 @@ def run(cfg: DatasetConfig, conn: sqlite3.Connection, run_id: int) -> None:
 
 
 def _branches(
-    cfg: DatasetConfig,
     tree: pl.DataFrame,
     X: np.ndarray,
-    labels: np.ndarray,
     rows: np.ndarray,
     cell: np.ndarray,
     n_read: np.ndarray,
-    rival_row: np.ndarray,
-    classes: list[str],
-    tau: float,
 ) -> pl.DataFrame:
-    """Return the quality_branches rows: the cells' tree with the rows read, their spread and the cut of every node.
+    """Return the quality_branches rows: the cells' tree with the rows read and their spread.
 
     Args:
+        tree: The cells' tree (cell_tree.parquet), sorted by node.
         X: The points of the rows read, float64, shape (q, d).
-        labels: The class code of every row of the dataset.
         rows: The rows read, shape (q,).
         cell: The cell of every row of the dataset.
         n_read: Per cell, the CSV rows of its rows read.
-        rival_row: The nearest rival row of every row read, -1 for none.
-        tau: The share of a node's rows its central values leave out.
-
-    The rival class of a node is the most frequent class of the nearest
-    rival rows of its rows read (ties to the lower code); its cut, per
-    original column, quality.cut_shares on its central values
-    (quality.node_intervals at tau) against the rows read of it.
     """
     at = {v: i for i, v in enumerate(tree["node"].to_list())}
     parent = np.array([at.get(v, -1) for v in tree["parent"].to_list()])
     node_cell = tree["cell"].fill_null(-1).to_numpy()
-    own_cell, own_class = cell[rows], labels[rows]
-    variance, n_rows = branch_spread(X, own_cell, parent, node_cell)
-    m = int(node_cell.max()) + 1
+    variance, n_rows = branch_spread(X, cell[rows], parent, node_cell)
     read = node_sums(parent, node_cell, n_read)
-    has_rival = rival_row >= 0
-    by_class = np.zeros((m, len(classes)), dtype=np.int64)
-    np.add.at(by_class, (own_cell[has_rival], labels[rival_row[has_rival]]), 1)
-    near = node_sums(parent, node_cell, by_class)
-    rival = np.where(near.sum(axis=1) > 0, near.argmax(axis=1), -1)
-    names = prepared_columns(cfg)
-    columns = list(dict.fromkeys(names))
-    owner = np.array([columns.index(name) for name in names], dtype=np.int64)
-    shares = np.empty((len(parent), len(columns)))
-    for c, column in enumerate(columns):
-        numeric = column in cfg.num_cols
-        values = column_values(X[:, owner == c], numeric)
-        central = node_intervals(values, own_cell, parent, node_cell, numeric, tau)
-        shares[:, c] = cut_shares(central, rival, values, own_class, numeric)
-    print(f"[quality_report] cuts on {len(columns)} columns measured", flush=True)
-    n_class = np.bincount(own_class, minlength=len(classes))
-    has_cut = rival >= 0
-    least = np.full(len(parent), np.nan)
-    least[has_cut] = shares[has_cut].min(axis=1)
-    cut_columns = [
-        (
-            json.dumps(
-                [
-                    [columns[c], float(shares[v, c])]
-                    for c in np.argsort(shares[v], kind="stable")
-                    if shares[v, c] < 0.5
-                ]
-            )
-            if has_cut[v]
-            else None
-        )
-        for v in range(len(parent))
-    ]
     return tree.select("node", "class", "parent", "cell").with_columns(
         n_rows=pl.Series(n_rows.astype(np.int64)),
         n_read=pl.Series(read.astype(np.float64)),
         variance=pl.Series(variance),
-        cut_class=pl.Series(
-            [classes[k] if k >= 0 else None for k in rival], dtype=pl.String
-        ),
-        cut_share=pl.Series(least).fill_nan(None),
-        n_cut_rows=pl.Series(np.where(has_cut, n_class[np.maximum(rival, 0)], 0)),
-        cut_columns=pl.Series(cut_columns, dtype=pl.String),
     )
 
 
@@ -357,13 +356,14 @@ def _conflict_with(
 
 def _rival_row(rival, cell_class, classes) -> dict:
     """Return the quality_rivals row of a cell and a rival class, without the regions (src.report.judge)."""
-    own, k, others, share = rival
+    own, k, others, share, ties = rival
     return {
         "cell": own,
         "class": classes[cell_class[own]],
         "rival_class": classes[k],
         "rival_cells": json.dumps(others),
         "rival_share": share,
+        "tie_share": ties,
     }
 
 
@@ -422,7 +422,8 @@ def _provenance(
         and <key>_n (provenance.key_coincidence summed over the cell's
         rows read known for the row and both neighbours); with a time,
         time_near, time_near_own and time_n (provenance.time_nearness,
-        the same).
+        the same); flow_copies and flow_n (provenance.same_flow summed
+        over the cell's rows read).
 
     Raises:
         ValueError: When provenance.parquet is not of the rows of the
@@ -471,6 +472,9 @@ def _provenance(
         summed("time_near", known, near)
         summed("time_near_own", known, near_own)
         summed("time_n", known, None)
+    repeated, copies = same_flow(origin, n)
+    summed("flow_copies", measured, repeated)
+    summed("flow_n", measured, copies)
     print(f"[quality_report] provenance of {len(row)} CSV rows measured", flush=True)
     per_cell = [
         {

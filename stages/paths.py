@@ -198,8 +198,9 @@ def rivals_file(cfg: DatasetConfig) -> Path:
     Returns:
         The parquet path: columns row (of the data file, the rows read,
         ascending), rival_row (its nearest row of another class, -1 for
-        none), confused (1, 0.5 or 0) and own_row (its nearest other
-        row of its class, -1 for none), as quality.nearest_rivals
+        none), confused (1 or 0), tied (bool: as near to its nearest
+        rival row as to its nearest own row) and own_row (its nearest
+        other row of its class, -1 for none), as quality.nearest_rivals
         returns them.
     """
     return cfg.output_dir / "rivals.parquet"

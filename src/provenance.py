@@ -6,9 +6,11 @@ for every row of the CSV, copies included (the copies of a row may come
 from different hosts). Stage quality_report measures them between each
 distinct row read and its nearest rival row (key_coincidence,
 time_nearness), with its nearest row of its own class as the control,
-the chance read on the rows read of each class, and describes the hosts
-of each region over all its rows (concentration). They never decide a
-verdict: they support one.
+the chance read on the rows read of each class, counts the copies of
+each row read that are the same flow written again (same_flow: equal on
+every provenance column, not only on the features), and describes the
+hosts of each region over all its rows (concentration). They never
+decide a verdict: they support one.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ __all__ = [
     "concentration",
     "key_coincidence",
     "read_provenance",
+    "same_flow",
     "time_nearness",
 ]
 
@@ -207,6 +210,40 @@ def key_coincidence(
     same, own = coincidence(rival_row), coincidence(own_row)
     chance = table[labels, labels[np.maximum(rival_row, 0)]]
     return tuple(np.where(every, x, np.nan) for x in (same, own, chance))
+
+
+def same_flow(origin: pl.DataFrame, n: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return, per distinct row, how many of its copies are the same flow written again.
+
+    A distinct row is equal on the features; its copies in the CSV may be
+    the same flow recorded twice (equal on every provenance column too)
+    or distinct flows that look alike (a flood, a scan, the same request
+    from many hosts). Only the CSV rows with every provenance column
+    known are counted.
+
+    Args:
+        origin: The CSV rows (provenance.parquet's): row, the row of the
+            data file each is a copy of, and the provenance columns
+            (KEYS and TIME), null when unknown.
+        n: The rows of the data file.
+
+    Returns:
+        Per row of the data file, shape (n,) int64: repeated, its CSV rows
+        with every column known that repeat another of them on every
+        column (their count less their distinct values); known, its CSV
+        rows with every column known less one (the copies that could be
+        repeated; 0 without any).
+    """
+    columns = [c for c in origin.columns if c in (*KEYS, TIME)]
+    known = origin.select("row", *columns).drop_nulls()
+    rows = known.group_by("row").len()
+    values = known.group_by("row", *columns).len().group_by("row").len()
+    counted = rows.join(values, on="row", suffix="_values")
+    at = counted["row"].to_numpy().astype(np.int64)
+    repeated, copies = np.zeros(n, dtype=np.int64), np.zeros(n, dtype=np.int64)
+    repeated[at] = (counted["len"] - counted["len_values"]).to_numpy()
+    copies[at] = (counted["len"] - 1).to_numpy()
+    return repeated, copies
 
 
 def time_nearness(

@@ -34,6 +34,7 @@ num_cols:
   - DNS_TTL_ANSWER
 
 cat_cols:
+  - L4_DST_PORT  # the service a flow targets: as Dst Port on CSE-CIC-IDS2018, a feature (and provenance)
   - PROTOCOL
   - TCP_FLAGS
   - CLIENT_TCP_FLAGS
@@ -43,7 +44,8 @@ cat_cols:
   - DNS_QUERY_TYPE
   - FTP_COMMAND_RET_CODE
 
-provenance:  # where each CSV row comes from, never a feature: measured per cell (NetFlow v2 has no time)
+provenance:  # where each CSV row comes from, a feature only for the destination port: measured per cell (NetFlow v2
+             #   has no time)
   src_ip: IPV4_SRC_ADDR
   src_port: L4_SRC_PORT
   dst_ip: IPV4_DST_ADDR

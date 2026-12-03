@@ -1,13 +1,13 @@
 """The verdicts of quality_report, at the dataset's tau.
 
 What quality_report measures depends on tau only through the cells,
-sized on it, and the central values of the cut: per cell its rows read
-(a uniform sample of its class) and their CSV rows, those with a null
-or invalid value or in a label conflict, the share of them confused
-with each rival class, and all its rows and their CSV rows; per node of
-each class's cut, the variance of its rows and, on each column, the
-share of its rival class's rows inside its central values (all its rows
-but tau). judge reads them at tau and the confidence, once, in the
+sized on it: per cell its rows read (a uniform sample of its class) and
+their CSV rows, those with a null or invalid value or in a label
+conflict, the share of them confused with each rival class, those whose
+distance to their nearest rival row of a class one column carries, by
+class and column, and all its rows and their CSV rows; per node of each
+class's cut, the variance of its rows. judge reads them at tau and the
+confidence, once, in the
 stage: it sums the measures of the cells up the cut, gives every node a
 verdict on every entry, a defect against a target
 (src.quality.node_verdicts), merges the cells into regions where no
@@ -55,6 +55,7 @@ class Verdicts:
 
     Attributes:
         rivals: The quality_rivals rows, with region and rival_regions.
+        shortcuts: The quality_shortcuts rows, with region.
         cells: The quality_cells rows, with region.
         regions: The quality_regions rows.
         classes: The quality_classes rows.
@@ -65,6 +66,7 @@ class Verdicts:
     """
 
     rivals: list[dict[str, Any]]
+    shortcuts: list[dict[str, Any]]
     cells: list[dict[str, Any]]
     regions: list[dict[str, Any]]
     classes: list[dict[str, Any]]
@@ -74,6 +76,7 @@ class Verdicts:
 def judge(
     cells: list[dict[str, Any]],
     rivals: list[dict[str, Any]],
+    shortcuts: list[dict[str, Any]],
     branches: pl.DataFrame,
     classes: list[str],
     tau: float,
@@ -83,10 +86,11 @@ def judge(
 
     Per node of every class's cut, the measures of its cells summed
     (COUNTS, the rows confused with each rival class as the sum of the
-    rival share times the rows, the provenance sums) and those the
-    stage measured on the node (variance, cut_*); then the verdict of
-    every entry (src.quality.node_verdicts, single_feature_cut against
-    the node's cut class, low_variability from
+    rival share times the rows, the rows of each rival class and column
+    of the shortcuts, the provenance sums) and the variance the stage
+    measured on the node; then the verdict of every entry
+    (src.quality.node_verdicts, single_feature_cut against every class
+    on the most rows of one column, low_variability from
     src.quality.low_variability_verdicts against the typical cell, one
     vote per class);
     then the regions (src.cells.merge_nodes on the raw verdicts). A
@@ -100,16 +104,23 @@ def judge(
             cell 0 to m - 1: cell, class, COUNTS, n_duplicates,
             conflict_with and the provenance columns of the cell
             (<key>_same, <key>_own, <key>_chance, <key>_n, time_near,
-            time_near_own, time_n; none without a provenance).
+            time_near_own, time_n, flow_copies, flow_n; none without a
+            provenance).
         rivals: The tau-free quality_rivals rows, one per cell and
             rival class: cell, class, rival_class, rival_cells (JSON
             list) and rival_share (of the cell's distinct rows).
+        shortcuts: The tau-free quality_shortcuts rows, one per cell,
+            rival class and column: cell, class, rival_class, column,
+            n_rows (its rows read whose distance to their nearest
+            rival row, of that class, the column carries) and distance
+            (the sum of the parts of those distances the column carries,
+            over its rows read whose nearest rival row is of that
+            class: evidence, read by no verdict).
         branches: The quality_branches rows, the cells' tree with the
             measures of every node: node, class (the code), parent (-1
             for a root), cell (null for a node that is not a cell),
-            n_rows, n_read, variance, cut_class (null for none),
-            cut_share, n_cut_rows, cut_columns (JSON list of [column,
-            share]), sorted by node, in pre-order per class.
+            n_rows, n_read and variance, sorted by node, in pre-order
+            per class.
         classes: The class names, by code.
         tau: The threshold, in (0, 0.5].
         confidence: The level of the intervals, in (0.5, 1).
@@ -120,8 +131,13 @@ def judge(
         n_cells, the sums of its cells, conflict_with,
         <defect>_share/_low/_high of the three structural defects,
         rival_class with rival_share/_low/_high (its highest),
-        minority_overlap_with and majority_overlap_with, cut_class,
-        cut_share/_low/_high and cut_columns, low_variability_branch,
+        minority_overlap_with, majority_overlap_with and
+        single_feature_cut_with (the classes it has each against),
+        cut_class and cut_share/_low/_high (the rival class and the
+        share of its rows of the strongest shortcut, ties to the lower
+        class code then column name) and cut_columns (JSON list of
+        [column, share] of the columns of that class, the highest
+        first), low_variability_branch,
         low_variability_share and low_variability_ratio, defects and
         undecided joined by ",", the provenance sums); classes (class,
         n_rows, n_read, all_rows, all_read, n_cells, n_regions,
@@ -151,6 +167,8 @@ def judge(
         present_cell[c, j] = 1.0
     confused = node_sums(parent, node_cell, confused_cell)
     present = node_sums(parent, node_cell, present_cell) > 0
+    pairs, shortcut = _shortcut_sums(shortcuts, parent, node_cell, m, code)
+    pair_class = np.array([j for j, _ in pairs], dtype=np.int64)
     conflict = _node_sets(
         parent, node_cell, [set(_listed(c["conflict_with"])) for c in cells]
     )
@@ -162,9 +180,6 @@ def judge(
     for v in range(k):  # a parent before its children
         if parent[v] >= 0:
             root[v] = root[parent[v]]
-    cut_class = [None if k is None else code[k] for k in branches["cut_class"]]
-    cut_share = branches["cut_share"].to_list()
-    n_cut = branches["n_cut_rows"].to_list()
     entries = [
         node_verdicts(
             own=int(node_class[v]),
@@ -174,9 +189,7 @@ def judge(
             missing_rows=float(count["missing_rows"][v]),
             conflict_rows=float(count["conflict_rows"][v]),
             confused={j: float(x) for j, x in enumerate(confused[v]) if x > 0},
-            cut_class=cut_class[v],
-            cut_share=cut_share[v],
-            n_cut_rows=int(n_cut[v] or 0),
+            shortcut=_most_by_class(shortcut[v], pair_class),
             low_variability=bool(compact[v]),
             tau=tau,
             confidence=confidence,
@@ -218,7 +231,8 @@ def judge(
         row.update(
             minority_overlap_with=_names(own["minority_overlap"], classes),
             majority_overlap_with=_names(own["majority_overlap"], classes),
-            **_cut(branches, t, confidence),
+            single_feature_cut_with=_names(own["single_feature_cut"], classes),
+            **_strongest(shortcut[t], pairs, rows, classes, confidence),
         )
         if compact[t]:
             b = top[t]
@@ -253,6 +267,10 @@ def judge(
         for c in cells
     ]
     rival_rows = [_rival_row(r, region, nodes) for r in rivals]
+    shortcut_rows = [
+        {"cell": r["cell"], "region": int(nodes[region[r["cell"]]]), **_without(r)}
+        for r in shortcuts
+    ]
     class_rows = _class_rows(cell_rows, regions, classes)
     stats = {
         "tau": tau,
@@ -270,7 +288,7 @@ def judge(
         **_shares(regions),
         "low_variability_reference": reference,
     }
-    return Verdicts(rival_rows, cell_rows, regions, class_rows, stats)
+    return Verdicts(rival_rows, shortcut_rows, cell_rows, regions, class_rows, stats)
 
 
 _MEASURED = ("cell", "region", "class", *COUNTS, "n_duplicates", "conflict_with")
@@ -342,21 +360,59 @@ def _worst_rival(
 _RIVAL = ("rival_class", "rival_share", "rival_share_low", "rival_share_high")
 
 
-def _cut(branches: pl.DataFrame, t: int, confidence: float) -> dict[str, Any]:
-    """Return cut_class, cut_share, cut_low, cut_high and cut_columns of a node (nulls without a rival class)."""
-    node = branches.row(t, named=True)
-    if node["cut_share"] is None:
-        return dict.fromkeys(
-            ("cut_class", "cut_share", "cut_low", "cut_high", "cut_columns")
-        )
-    low, high = share_bounds(node["cut_share"], node["n_cut_rows"], confidence)
-    return {
-        "cut_class": node["cut_class"],
-        "cut_share": float(node["cut_share"]),
-        "cut_low": low,
-        "cut_high": high,
-        "cut_columns": node["cut_columns"],
-    }
+def _shortcut_sums(
+    shortcuts: list[dict[str, Any]],
+    parent: np.ndarray,
+    node_cell: np.ndarray,
+    m: int,
+    code: dict[str, int],
+) -> tuple[list[tuple[int, str]], np.ndarray]:
+    """Return the (rival class, column) pairs the cells have and, per node, the rows of each summed up the cut.
+
+    Returns:
+        The pairs, sorted (class code, then column name), and the rows
+        of each per node, shape (k, pairs).
+    """
+    pairs = sorted({(code[r["rival_class"]], r["column"]) for r in shortcuts})
+    at = {pair: i for i, pair in enumerate(pairs)}
+    per_cell = np.zeros((m, len(pairs)))
+    for r in shortcuts:
+        per_cell[r["cell"], at[(code[r["rival_class"]], r["column"])]] += r["n_rows"]
+    return pairs, node_sums(parent, node_cell, per_cell)
+
+
+def _most_by_class(rows: np.ndarray, pair_class: np.ndarray) -> dict[int, float]:
+    """Return, by rival class, the most rows of one of its columns (the shortcut of src.quality.node_verdicts)."""
+    most: dict[int, float] = {}
+    for i in np.flatnonzero(rows > 0):
+        k = int(pair_class[i])
+        most[k] = max(most.get(k, 0.0), float(rows[i]))
+    return most
+
+
+def _strongest(
+    rows: np.ndarray,
+    pairs: list[tuple[int, str]],
+    n_rows: float,
+    classes: list[str],
+    confidence: float,
+) -> dict[str, Any]:
+    """Return cut_class, cut_share, cut_low, cut_high and cut_columns of a node's strongest shortcut, nulls without one."""
+    if not (rows > 0).any():
+        return dict.fromkeys(_CUT)
+    i = int(np.argmax(rows))  # ties to the lower pair: class code, then column
+    k = pairs[i][0]
+    share = float(rows[i] / n_rows)
+    low, high = share_bounds(share, n_rows, confidence)
+    columns = [
+        [pairs[j][1], float(rows[j] / n_rows)]
+        for j in np.argsort(-rows, kind="stable")
+        if pairs[j][0] == k and rows[j] > 0
+    ]
+    return dict(zip(_CUT, (classes[k], share, low, high, json.dumps(columns))))
+
+
+_CUT = ("cut_class", "cut_share", "cut_low", "cut_high", "cut_columns")
 
 
 def _class_rows(

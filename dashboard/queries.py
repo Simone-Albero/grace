@@ -559,6 +559,7 @@ _LISTS = (
     "conflict_with",
     "minority_overlap_with",
     "majority_overlap_with",
+    "single_feature_cut_with",
 )  # the comma lists of quality_cells and quality_regions
 
 
@@ -604,9 +605,9 @@ def _logged(
 ) -> Verdicts:
     """Return the verdicts a quality_report run logged, as src.report.judge returned them.
 
-    Read from quality_rivals, quality_cells, quality_regions,
-    quality_classes and quality_stats of the run: the stage judged once,
-    at its quality.tau.
+    Read from quality_rivals, quality_shortcuts, quality_cells,
+    quality_regions, quality_classes and quality_stats of the run: the
+    stage judged once, at its quality.tau.
 
     Args:
         cfg: The dataset.
@@ -615,30 +616,26 @@ def _logged(
 
     Raises:
         LookupError: When the cells were cut again after the run, or the
-            run is of an older quality_report (no cut_share in
-            quality_branches).
+            run is of an older quality_report (no all_read in
+            quality_cells, no single_feature_cut_with in quality_regions).
     """
     if _latest_run(conn, "cells", cfg)["id"] > run["id"]:
         raise LookupError("run quality_report again: the cells were cut after it")
     key = (str(cfg.db_path.resolve()), run["id"])
     if key not in _LOGGED:
-        branches = _rows(
-            conn, "quality_report", "quality_branches", run, missing_ok=True
-        )
-        if not branches or "cut_share" not in branches[0]:
-            raise LookupError("run quality_report again: it is of an older version")
         cells = _rows(conn, "quality_report", "quality_cells", run)
-        if cells and "all_read" not in cells[0]:
+        regions = _rows(conn, "quality_report", "quality_regions", run)
+        if (cells and "all_read" not in cells[0]) or (
+            regions and "single_feature_cut_with" not in regions[0]
+        ):
             raise LookupError("run quality_report again: it is of an older version")
         if len(_LOGGED) >= 8:
             _LOGGED.clear()
         _LOGGED[key] = Verdicts(
             rivals=_where(conn, "quality_rivals", run, "1"),
+            shortcuts=_where(conn, "quality_shortcuts", run, "1"),
             cells=sorted(cells, key=lambda c: c["cell"]),
-            regions=sorted(
-                _rows(conn, "quality_report", "quality_regions", run),
-                key=lambda r: r["region"],
-            ),
+            regions=sorted(regions, key=lambda r: r["region"]),
             classes=_rows(conn, "quality_report", "quality_classes", run),
             stats=_rows(conn, "quality_report", "quality_stats", run)[0],
         )

@@ -15,20 +15,29 @@ a row read is searched among all the rows of the dataset. The defects
   feature to a row of another class: no classifier tells them apart;
   data.conflict_groups, in stage clean);
 - OVERLAP, against a rival class: a row is confused with a class when
-  its nearest row in the dataset, itself left out, is of that class
-  (nearest_rivals, the leave-one-out 1-NN against every row, exact, no
-  model; a local N3 of Ho & Basu, kDN of Smith et al. with one
-  neighbour). minority_overlap: at least one half of the node's rows
+  its nearest row in the dataset, itself left out, is of that class and
+  nearer than its nearest own row (nearest_rivals, the leave-one-out
+  1-NN against every row, exact, no model; a local N3 of Ho & Basu, kDN
+  of Smith et al. with one neighbour). A row as near to its nearest
+  rival row as to its nearest own row (a tie: they differ from it by the
+  same amount) is not confused: no class is nearer. The share of the
+  tied rows is logged next to the share confused, as evidence, and read
+  by no verdict. minority_overlap: at least one half of the node's rows
   are (rival_shares): its class is the minority where it lies, as rows
   under a wrong label, or a true minority, would be. majority_overlap:
   that share reaches tau, against a class it has no minority_overlap
   against;
-- GENERALIZATION: single_feature_cut, against the node's rival class
-  (the most frequent class of its rows' nearest rival rows), one column
-  alone separates the node from that class: under tau of that class's
-  rows fall inside the central values of the node on the column, those
-  of all its rows but tau (node_intervals, cut_shares: a local F3 with
-  an error of at most tau on either side); low_variability, the node
+- GENERALIZATION: single_feature_cut, against a rival class, at least
+  one half of the node's rows are set apart from their nearest rival
+  row, of that class, by one column, the same for them all: that column
+  carries at least one half of their squared distance to it
+  (dominant_columns, shortcut_rows). The verdict says where a model can
+  tell the two classes by that column; it does not say that a model
+  does, as other columns may tell them too. Next to it, as evidence
+  and with no verdict, the part of that distance every column carries
+  (distance_parts), summed per cell and rival class: the columns of a
+  region ranked by what sets it apart from a rival class;
+  low_variability, the node
   lies in a branch of its class's cut that holds at least tau of the
   class's CSV rows and is no more spread than the typical cell, one
   vote per class (branch_spread, low_variability_reference,
@@ -43,7 +52,8 @@ The copies of a row are no independent trials: the share of duplicates
 is of the CSV rows, its interval on the distinct rows. low_variability
 alone is no share: a large branch holds many rows, and its variance is
 compared as it is. tau is the one threshold chosen; one half, the
-majority, is the other. Every measure but the copies and the size of a
+majority, is the other (minority_overlap, single_feature_cut, and the
+part of a distance one column carries). Every measure but the copies and the size of a
 branch is computed on distinct rows, unweighted.
 """
 
@@ -55,18 +65,18 @@ __all__ = [
     "OVERLAP",
     "STRUCTURAL",
     "branch_spread",
-    "column_values",
-    "cut_shares",
+    "distance_parts",
+    "dominant_columns",
     "invalid_values",
     "low_variability_reference",
     "low_variability_verdicts",
     "nearest_rivals",
-    "node_intervals",
     "node_sums",
     "node_verdicts",
     "resolution_rows",
     "rival_shares",
     "share_bounds",
+    "shortcut_rows",
     "verdict",
 ]
 
@@ -85,8 +95,8 @@ DEFECTS = STRUCTURAL + OVERLAP + GENERALIZATION
 
 def nearest_rivals(
     points: np.ndarray, labels: np.ndarray, queries: np.ndarray
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return, for every row asked, its nearest row of another class, whether it is confused with it, and its nearest own row.
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return, for every row asked, its nearest row of another class, whether it is confused with it or tied, and its nearest own row.
 
     Euclidean and exact, against every row of the dataset, by brute
     force: the rows are scanned class by class, _REFERENCE_ROWS at a
@@ -96,9 +106,9 @@ def nearest_rivals(
     again as sums of squared differences. A row is confused with the
     class of its nearest rival row when that row is nearer than its
     nearest own row, itself left out (the leave-one-out 1-NN on the
-    whole dataset); at the same distance (relative tolerance _TIE) it
-    counts one half. Of rows at the same distance, the first in the
-    scan. The nearest own row is the control of the provenance measures
+    whole dataset); at the same distance (relative tolerance _TIE) it is
+    tied and not confused. Of rows at the same distance, the first in
+    the scan. The nearest own row is the control of the provenance measures
     (src.provenance).
 
     Args:
@@ -109,11 +119,13 @@ def nearest_rivals(
 
     Returns:
         Per row asked, shape (q,): the position of its nearest row of
-        another class (int64, -1 when the rows are of one class); how
-        much it is confused with it (float: 1, 0.5 or 0; 1 for the only
-        row of its class, 0 without a rival row); and the position of
-        its nearest other row of its class (int64, -1 for the only row
-        of its class).
+        another class (int64, -1 when the rows are of one class);
+        whether it is confused with it (float: 1 or 0; 1 for the only
+        row of its class, 0 without a rival row); whether it is tied
+        (bool: as near to its nearest rival row as to its nearest own
+        row; false for the only row of its class and without a rival
+        row); and the position of its nearest other row of its class
+        (int64, -1 for the only row of its class).
     """
     labels = np.asarray(labels)
     queries = np.asarray(queries, dtype=np.int64)
@@ -148,10 +160,11 @@ def nearest_rivals(
     has_rival = rival_row >= 0
     with np.errstate(invalid="ignore"):  # inf - inf where a side has no row
         tie = np.abs(rival_d - mine_d) <= _TIE * np.maximum(mine_d, 1.0)
-    confused = np.where(tie, 0.5, (rival_d < mine_d).astype(np.float64))
+    tie &= has_rival & (own_row >= 0)
+    confused = ((rival_d < mine_d) & ~tie).astype(np.float64)
     confused[own_row < 0] = 1.0  # no row of its own: its nearest row is a rival's
     confused[~has_rival] = 0.0
-    return rival_row, confused, own_row
+    return rival_row, confused, tie, own_row
 
 
 def rival_shares(
@@ -159,46 +172,50 @@ def rival_shares(
     rows: np.ndarray,
     rival_row: np.ndarray,
     confused: np.ndarray,
+    tied: np.ndarray,
     cell_class: np.ndarray,
-) -> list[tuple[int, int, list[int], float]]:
-    """Return, per cell and rival class, its rival cells and the share of its rows read confused with that class.
+) -> list[tuple[int, int, list[int], float, float]]:
+    """Return, per cell and rival class, its rival cells and the shares of its rows read confused and tied with that class.
 
     The rival classes of a cell are the classes of the nearest rival
     rows of its rows read, its rival cells of a class the cells those
-    rows lie in. The share is over the cell's rows read: the sum of how
-    much each row whose nearest rival row is of that class is confused
-    with it, over the cell's rows read.
+    rows lie in. The shares are over the cell's rows read: of the rows
+    whose nearest rival row is of that class, those confused with it,
+    and those tied (as near to it as to their nearest own row).
 
     Args:
         cell: The cell of every row of the dataset, shape (n,).
         rows: The rows read (nearest_rivals' queries), shape (q,).
         rival_row: Their nearest rows of another class (nearest_rivals),
             shape (q,), -1 for none.
-        confused: How much each is confused with it, shape (q,).
+        confused: Whether each is confused with it (1 or 0), shape (q,).
+        tied: Whether each is tied with it, shape (q,).
         cell_class: The class of every cell.
 
     Returns:
         (cell, rival class, its rival cells of that class sorted, the
-        share), sorted by cell then class; none for rows without a
-        rival row.
+        share confused, the share tied), sorted by cell then class; none
+        for rows without a rival row.
     """
     cell, rival_row = np.asarray(cell), np.asarray(rival_row)
     own_cell = cell[np.asarray(rows, dtype=np.int64)]
     confused, cell_class = np.asarray(confused, dtype=np.float64), np.asarray(
         cell_class
     )
+    tied = np.asarray(tied, dtype=bool)
     size = np.bincount(own_cell, minlength=len(cell_class))
     found: dict[tuple[int, int], list] = {}
     for i in np.flatnonzero(rival_row >= 0).tolist():
         other = int(cell[rival_row[i]])
         entry = found.setdefault(
-            (int(own_cell[i]), int(cell_class[other])), [set(), 0.0]
+            (int(own_cell[i]), int(cell_class[other])), [set(), 0.0, 0.0]
         )
         entry[0].add(other)
         entry[1] += float(confused[i])
+        entry[2] += float(tied[i])
     return [
-        (c, k, sorted(cells), total / size[c])
-        for (c, k), (cells, total) in sorted(found.items())
+        (c, k, sorted(cells), total / size[c], ties / size[c])
+        for (c, k), (cells, total, ties) in sorted(found.items())
     ]
 
 
@@ -416,6 +433,143 @@ def branch_spread(
     return variance, n_rows
 
 
+def distance_parts(X: np.ndarray, R: np.ndarray, owner: np.ndarray) -> np.ndarray:
+    """Return, per row, the part of its squared distance to its nearest rival row that every column carries.
+
+    The squared euclidean distance between a row and its nearest rival
+    row (nearest_rivals) is the sum, over the original columns, of the
+    squared differences on their point columns (a numeric column one, a
+    categorical its one-hot slots). The part of a column is its share of
+    that sum: the parts of a row add up to 1.
+
+    Args:
+        X: The points of the rows, shape (q, d) float64.
+        R: The points of their nearest rival rows, shape (q, d) float64.
+        owner: The original column of every point column, shape (d,),
+            0 to c - 1.
+
+    Returns:
+        Shape (q, c) float64, in [0, 1]: per row the part of every
+        original column, a row of zeros for a row equal to its rival row
+        (a label conflict: no distance).
+    """
+    part = _column_distances(X, R, owner)
+    total = part.sum(axis=1, keepdims=True)
+    return np.divide(part, total, out=np.zeros_like(part), where=total > 0)
+
+
+def dominant_columns(X: np.ndarray, R: np.ndarray, owner: np.ndarray) -> np.ndarray:
+    """Return, per row, the column that carries at least half of its squared distance to its nearest rival row.
+
+    The squared euclidean distance between a row and its nearest rival
+    row (nearest_rivals) is the sum, over the original columns, of the
+    squared differences on their point columns (a numeric column one, a
+    categorical its one-hot slots). A column carries the distance when
+    its part is one half or more: the two rows lie close on every other
+    column taken together, and that column alone sets them apart, so a
+    model can tell them by it and by nothing else near them. One half,
+    the majority, is the threshold of minority_overlap: no other is
+    chosen. A row equal to its rival row (a label conflict) has no
+    distance and no column.
+
+    Args:
+        X: The points of the rows, shape (q, d) float64.
+        R: The points of their nearest rival rows, shape (q, d) float64.
+        owner: The original column of every point column, shape (d,),
+            0 to c - 1.
+
+    Returns:
+        Per row, shape (q,) int64: the column that carries at least half
+        of the distance (ties to the lower column), -1 for none (no
+        column does, or the distance is 0).
+    """
+    part = _column_distances(X, R, owner)
+    total = part.sum(axis=1)
+    top = part.argmax(axis=1) if part.shape[1] else np.zeros(len(part), dtype=np.int64)
+    carried = (total > 0) & (2 * part[np.arange(len(part)), top] >= total)
+    return np.where(carried, top, -1).astype(np.int64)
+
+
+def _column_distances(X: np.ndarray, R: np.ndarray, owner: np.ndarray) -> np.ndarray:
+    """Return, per row and original column, the squared distance between the row and its rival row on that column.
+
+    Args:
+        X: The points of the rows, shape (q, d).
+        R: The points of their nearest rival rows, shape (q, d).
+        owner: The original column of every point column, shape (d,),
+            0 to c - 1.
+
+    Returns:
+        Shape (q, c) float64: the squared differences on the point
+        columns of every original column, summed.
+    """
+    X, R = np.asarray(X, dtype=np.float64), np.asarray(R, dtype=np.float64)
+    owner = np.asarray(owner, dtype=np.int64)
+    width = int(owner.max()) + 1 if len(owner) else 0
+    to_column = np.zeros((len(owner), width))
+    to_column[np.arange(len(owner)), owner] = 1.0
+    return ((X - R) ** 2) @ to_column
+
+
+def shortcut_rows(
+    cell: np.ndarray,
+    rows: np.ndarray,
+    rival_row: np.ndarray,
+    column: np.ndarray,
+    parts: np.ndarray,
+    labels: np.ndarray,
+) -> list[tuple[int, int, int, int, float]]:
+    """Return, per cell, rival class and column, its rows read that column sets apart and the distance it carries.
+
+    Args:
+        cell: The cell of every row of the dataset, shape (n,).
+        rows: The rows read (nearest_rivals' queries), shape (q,).
+        rival_row: Their nearest rows of another class, shape (q,), -1
+            for none.
+        column: The column that carries the distance of each to it
+            (dominant_columns), shape (q,), -1 for none.
+        parts: The part of that distance every column carries
+            (distance_parts), shape (q, c), zeros for a row without a
+            rival row.
+        labels: The class code of every row of the dataset, shape (n,).
+
+    Returns:
+        (cell, rival class, column, rows, distance), sorted: of the
+        cell's rows read whose nearest rival row is of the rival class,
+        those whose distance to it the column carries (at least half),
+        and the sum of the parts of their distances the column carries
+        (in rows: the parts of a row add up to 1). One entry per column
+        with a part above 0; none for a row without a rival row or
+        equal to it.
+    """
+    rows = np.asarray(rows, dtype=np.int64)
+    rival_row, column = np.asarray(rival_row), np.asarray(column)
+    parts = np.asarray(parts, dtype=np.float64)
+    has = rival_row >= 0
+    if not has.any():
+        return []
+    keys = np.stack(
+        [np.asarray(cell)[rows[has]], np.asarray(labels)[rival_row[has]]], axis=1
+    )
+    groups, at = np.unique(keys, axis=0, return_inverse=True)
+    at = at.ravel()
+    distance = np.zeros((len(groups), parts.shape[1]))
+    np.add.at(distance, at, parts[has])
+    counted = np.zeros_like(distance)
+    carried = column[has] >= 0
+    np.add.at(counted, (at[carried], column[has][carried]), 1.0)
+    return [
+        (
+            int(groups[g, 0]),
+            int(groups[g, 1]),
+            int(j),
+            int(counted[g, j]),
+            float(distance[g, j]),
+        )
+        for g, j in zip(*np.nonzero(distance > 0))
+    ]
+
+
 def node_sums(
     parent: np.ndarray, node_cell: np.ndarray, per_cell: np.ndarray
 ) -> np.ndarray:
@@ -442,154 +596,6 @@ def node_sums(
         if parent[v] >= 0:
             out[parent[v]] += out[v]
     return out
-
-
-def node_intervals(
-    values: np.ndarray,
-    cell: np.ndarray,
-    parent: np.ndarray,
-    node_cell: np.ndarray,
-    numeric: bool,
-    tau: float,
-) -> np.ndarray:
-    """Return, per node of a cut, the central values its rows take on one column: at least 1 - tau of its rows.
-
-    Numeric: the interval left once the floor(tau n / 2) least and as
-    many greatest values of its n rows are dropped. Categorical: its
-    most frequent slots, the most frequent first (ties to the lower
-    slot), until they hold all of its rows but at most floor(tau n). An
-    order statistic, not an extreme: a few far rows do not widen it,
-    and a sample reads it as every row would, within its error.
-
-    Args:
-        values: The column's value of every row, shape (n,)
-            (column_values: the number, or the index of the active
-            one-hot slot, -1 for none).
-        cell: The cell of every row, shape (n,).
-        parent: The parent of every node, -1 for a root; a parent comes
-            before its children.
-        node_cell: The cell of every node, -1 for a node that is not a
-            cell; the cells are the leaves.
-        numeric: Whether the column is numeric.
-        tau: The share of a node's rows left out, in (0, 0.5].
-
-    Returns:
-        Numeric: shape (k, 2) float, the least and the most value kept
-        of each node's rows (NaN for a node without rows). Categorical:
-        shape (k, s + 1) bool, whether each slot is kept, s the slots,
-        the last for no slot (-1).
-    """
-    values, cell = np.asarray(values, dtype=np.float64), np.asarray(cell)
-    parent, node_cell = np.asarray(parent), np.asarray(node_cell)
-    k = len(parent)
-    children: list[list[int]] = [[] for _ in range(k)]
-    for v in range(k):
-        if parent[v] >= 0:
-            children[parent[v]].append(v)
-    order, stack = [], [v for v in range(k - 1, -1, -1) if parent[v] < 0]
-    while stack:  # depth first: the leaves below a node come one after the other
-        v = stack.pop()
-        order.append(v)
-        stack.extend(reversed(children[v]))
-    leaves = [v for v in order if node_cell[v] >= 0]
-    rank = np.full(int(node_cell.max()) + 1, len(leaves), dtype=np.int64)
-    rank[node_cell[leaves]] = np.arange(len(leaves))
-    first, last = np.full(k, len(leaves), dtype=np.int64), np.full(
-        k, -1, dtype=np.int64
-    )
-    for v in reversed(order):  # children before their parent
-        if node_cell[v] >= 0:
-            first[v] = last[v] = rank[node_cell[v]]
-        if parent[v] >= 0:
-            first[parent[v]] = min(first[parent[v]], first[v])
-            last[parent[v]] = max(last[parent[v]], last[v])
-    of_row = rank[cell]
-    by = np.argsort(of_row, kind="stable")
-    start = np.searchsorted(of_row[by], np.arange(len(leaves) + 1))
-    span = [
-        (start[first[v]], start[last[v] + 1]) if last[v] >= 0 else (0, 0)
-        for v in range(k)
-    ]
-    if numeric:
-        ordered = values[by]
-        out = np.full((k, 2), np.nan)
-        for v, (a, b) in enumerate(span):
-            n = b - a
-            if n == 0:
-                continue
-            drop = int(tau * n / 2 + 1e-9)  # floor, but for rounding
-            kept = np.partition(ordered[a:b], (drop, n - 1 - drop))
-            out[v] = kept[drop], kept[n - 1 - drop]
-        return out
-    slots = _slots(values)
-    width = int(slots.max()) + 1 if len(slots) else 1
-    ordered = slots[by]
-    out = np.zeros((k, width), dtype=bool)
-    for v, (a, b) in enumerate(span):
-        n = b - a
-        if n == 0:
-            continue
-        counts = np.bincount(ordered[a:b], minlength=width)
-        top = np.argsort(
-            -counts, kind="stable"
-        )  # the most frequent first, ties to the lower slot
-        need = n - int(tau * n + 1e-9)
-        out[v, top[: int(np.searchsorted(np.cumsum(counts[top]), need)) + 1]] = True
-    return out
-
-
-def cut_shares(
-    ranges: np.ndarray,
-    rival_class: np.ndarray,
-    values: np.ndarray,
-    labels: np.ndarray,
-    numeric: bool,
-) -> np.ndarray:
-    """Return, per node, the share of its rival class's rows inside its central values on one column.
-
-    A numeric column: the share of the distinct rows of the rival class
-    whose value lies in the node's interval (node_intervals). A
-    categorical one: of those whose slot is one the node keeps. A low
-    share means the column alone separates the node from its rival
-    class, a one-column rule that leaves out at most tau of the node and
-    lets in that share of the rival: a local F3 of Ho & Basu on the
-    central values instead of [min, max], which one far row widens.
-
-    Args:
-        ranges: Per node, what node_intervals returns for the column.
-        rival_class: The rival class of every node (the most frequent
-            class of its rows' nearest rival rows, ties to the lower
-            code), -1 for none.
-        values: The column's value of every row, shape (n,)
-            (column_values).
-        labels: The class code of every row, shape (n,).
-        numeric: Whether the column is numeric.
-
-    Returns:
-        Per node, shape (k,) float in [0, 1]; NaN for a node without a
-        rival class.
-    """
-    values, labels = np.asarray(values, dtype=np.float64), np.asarray(labels)
-    rival_class = np.asarray(rival_class)
-    shares = np.full(len(rival_class), np.nan)
-    slot = None if numeric else _slots(values)
-    for k in np.unique(rival_class[rival_class >= 0]):
-        nodes = np.flatnonzero(rival_class == k)
-        of_k = labels == k
-        if numeric:
-            sorted_k = np.sort(values[of_k])
-            low, high = ranges[nodes, 0], ranges[nodes, 1]
-            inside = np.searchsorted(sorted_k, high, side="right") - np.searchsorted(
-                sorted_k, low, side="left"
-            )
-            shares[nodes] = np.maximum(inside, 0) / len(sorted_k)
-        else:
-            width = ranges.shape[1]
-            share_of_slot = (
-                np.bincount(slot[of_k], minlength=width)[:width] / of_k.sum()
-            )
-            shares[nodes] = ranges[nodes].astype(np.float64) @ share_of_slot
-    return shares
 
 
 def low_variability_reference(
@@ -682,9 +688,7 @@ def node_verdicts(
     missing_rows: float,
     conflict_rows: float,
     confused: dict[int, float],
-    cut_class: int | None,
-    cut_share: float | None,
-    n_cut_rows: int,
+    shortcut: dict[int, float],
     low_variability: bool,
     tau: float,
     confidence: float,
@@ -702,12 +706,11 @@ def node_verdicts(
     - against every other class k: the share of its rows confused with
       k (0 when none is), minority_overlap against one half,
       majority_overlap against tau;
-    - single_feature_cut, against its cut class (the node's rival
-      class): True when the upper bound of the cut share, on the cut
-      class's distinct rows, lies under tau, False when its lower bound
-      reaches tau; the least share over the columns decides, the bounds
-      growing with the share. Two nodes cut against two classes have two
-      entries, so a merge (src.cells.merge_nodes) keeps them apart;
+    - single_feature_cut, against every other class k: the most of its
+      rows, over the columns, whose distance to their nearest rival row,
+      of class k, one column carries (shortcut), against one half: most
+      of its rows are set apart from the rows of k next to them by that
+      column;
     - low_variability, against no class: as low_variability_verdicts
       found it, never undecided.
 
@@ -719,12 +722,11 @@ def node_verdicts(
         missing_rows: Its distinct rows with a null or invalid value.
         conflict_rows: Its distinct rows equal to a row of another
             class.
-        confused: By rival class, its rows confused with it (the sum of
-            how much each is, a tie one half).
-        cut_class: The class code of its rival class, None without one.
-        cut_share: Its least cut share over the columns (cut_shares),
-            None without a rival class.
-        n_cut_rows: The distinct rows of its rival class.
+        confused: By rival class, its rows confused with it (nearer to
+            a row of it than to any row of its own; a tie is not).
+        shortcut: By rival class, the most of its distinct rows, over the
+            columns, whose distance to their nearest rival row, of that
+            class, one column carries (dominant_columns).
         low_variability: Whether it has low_variability.
         tau: The threshold, in (0, 0.5].
         confidence: The level of the intervals, in (0.5, 1).
@@ -749,10 +751,8 @@ def node_verdicts(
         bounds = share_bounds(confused.get(k, 0.0) / n_rows, n_rows, confidence)
         found[("minority_overlap", k)] = verdict(*bounds, 0.5)
         found[("majority_overlap", k)] = verdict(*bounds, tau)
-    if cut_class is not None and cut_share is not None:
-        reached = judged(cut_share, n_cut_rows, tau)  # the share reaches tau: no cut
-        found[("single_feature_cut", cut_class)] = (
-            None if reached is None else not reached
+        found[("single_feature_cut", k)] = judged(
+            shortcut.get(k, 0.0) / n_rows, n_rows, 0.5
         )
     found[("low_variability", None)] = bool(low_variability)
     return found
@@ -762,27 +762,3 @@ _TIE = 1e-9  # relative tolerance under which two distances tie
 _REFERENCE_ROWS = 16_384  # rows of the dataset nearest_rivals reads at once
 _QUERY_ROWS = 2_048  # rows asked nearest_rivals compares at once, on each thread
 _WORKERS = 4  # threads of nearest_rivals
-
-
-def column_values(Z: np.ndarray, numeric: bool) -> np.ndarray:
-    """Return the values of one original column from its point columns.
-
-    Args:
-        Z: Its point columns, shape (n, s): one for a number, its
-            one-hot slots for a categorical.
-        numeric: Whether it is numeric.
-
-    Returns:
-        Shape (n,) float: the number, or the index of the active slot
-        (-1 for none).
-    """
-    if numeric:
-        return Z[:, 0]
-    return np.where(Z.max(axis=1) > 0, Z.argmax(axis=1), -1).astype(float)
-
-
-def _slots(values: np.ndarray) -> np.ndarray:
-    """Return the slot of every value of a categorical column (column_values), the last one for no slot (-1)."""
-    codes = np.asarray(values).astype(np.int64)
-    width = int(codes.max()) + 2 if len(codes) else 1
-    return np.where(codes < 0, width - 1, codes)

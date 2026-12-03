@@ -75,7 +75,7 @@ The yamls in `configs/datasets/` are further examples.
 |---|---|---|
 | `quality.tau` | 0.1 | the one threshold of the report (see the table below) |
 | `quality.confidence` | 0.95 | level of the Wilson interval every share of a cell is read with |
-| `cells.max_sample_rows` | 20000 | most distinct rows of a class the method reads (a bound of computation); `null` reads every row |
+| `cells.max_sample_rows` | 10000 | most distinct rows of a class the method reads (a bound of computation); `null` reads every row |
 
 tau and the confidence also set the size of the cells, z² / (4 tau²) rows: 68 at the defaults. A smaller tau or a
 higher confidence asks for larger cells, so another tau means running `cells` and `quality_report` again. The
@@ -96,8 +96,10 @@ in its region's rows.
 | `cells` | samples each class, builds its Ward tree on the rows read, splits while a node holds at least twice the cell size | `cells.parquet`, `assignments.parquet`, `cell_tree.parquet` |
 | `quality_report` | finds the nearest rows of every row read among all the rows, measures every cell and every branch, judges every branch at tau and merges the cells into regions | `rivals.parquet`, tables in the DB |
 
-A row is confused with another class when its nearest row in the dataset belongs to that class. The `rival_share`
-of a group of rows against a class is the share of its rows confused with it. Every share is read with its interval
+A row is confused with another class when its nearest row in the dataset belongs to that class and is nearer than its
+nearest row of its own class; a row as near to both is tied, and not confused. The `rival_share` of a group of rows
+against a class is the share of its rows confused with it; the `tie_share`, the share tied with it, is logged next
+to it as evidence and decides no verdict. Every share is read with its interval
 on the group's rows: the group has a defect (yes), has it not (no), or is undecided when the interval straddles the
 threshold.
 
@@ -107,7 +109,8 @@ undecided verdict never stops a merge.
 
 Provenance, when the dataset names it, supports a verdict and never decides one: for each key and for the time, how
 often a row shares it with its nearest rival row, against its nearest row of its own class (the control) and chance,
-and the hosts of each region.
+the hosts of each region, and how many of its copies are the same flow written again (equal on every provenance column
+too) rather than distinct flows that look alike (a flood, a scan).
 
 ## Defects
 
@@ -118,7 +121,7 @@ and the hosts of each region.
 | structural | `label_conflict` | at least tau of its rows equal a row of another class on every feature | no classifier can tell them apart |
 | overlap | `minority_overlap` | its `rival_share` against a class is at least one half | its class is the minority where it lies: wrong labels, or a true minority |
 | overlap | `majority_overlap` | its `rival_share` is at least tau, and it has no `minority_overlap` against that class | part of it is mixed with the other class |
-| generalization | `single_feature_cut` | under tau of its rival class's rows fall inside its central values on one column (those of all its rows but tau) | one column alone separates them: an artefact or a legitimate signal |
+| generalization | `single_feature_cut` | against a rival class, at least one half of its rows are set apart from their nearest rival row, of that class, by one column, the same for them all: that column carries at least half of their squared distance to it | a model can tell the two classes by that column there (it need not: other columns may tell them too): an artefact or a legitimate signal |
 | generalization | `low_variability` | it lies in a branch holding at least tau of its class's CSV rows, no more spread than the typical cell (the median over the classes of each class's median cell) | near copies of one flow: a model sees the same rows in training and test |
 
 The names describe the geometry, not the cause: whether a `minority_overlap` is a wrong label or a true minority,
@@ -144,8 +147,10 @@ dataset). Every table carries a `run_id`.
 
 - A measure: a function in `src/quality.py`, called in `stages/quality_report.py`. A measure of a cell that adds up
   goes in `quality_cells` (`src/report.judge` sums it up the tree); one that does not is measured on every branch, in
-  `quality_branches`. A measure must not depend on tau: tau is applied in `src/report.judge`, and enters the
-  measures only through the size of the cells and the central values of `single_feature_cut`.
+  `quality_branches`; one by rival class and column, as the shortcuts of `single_feature_cut`, in a table of its own
+  (`quality_shortcuts`, which also holds, as evidence read by no verdict, the part of the distance to the rival class
+  every column carries: `distance`, ranking the columns of a region by what sets it apart from that class). A measure must not depend on tau: tau is applied in `src/report.judge`, and enters the
+  measures only through the size of the cells.
 - A defect: its name in a family of `src/quality.py` (`DEFECTS`), its verdict in `node_verdicts`, its columns in the
   region rows of `src/report.judge`, and a line in the table above.
 
@@ -158,8 +163,9 @@ dataset). Every table carries a `run_id`.
   rows.
 - Every share treats a region's distinct rows as independent trials; rows that share their nearest rival row are
   not quite, so the intervals are a little narrower than true. The copies of a row count once.
-- `single_feature_cut` reads a region's central values on a column, all its rows but tau: the interval comes from
-  the rows read, and its error is not in the interval of the share.
+- `single_feature_cut` weighs a column by its part of the distance, so it depends on the representation (the log,
+  the standardisation, the weight of a one-hot column): a column of few values far apart, once standardised, carries
+  the distance more easily. It says where a model can tell two classes by one column, not that a model does.
 - `low_variability` has no interval, and its reference, the typical cell, depends on tau and, one vote each, on the
   classes of the dataset. In a class of fewer than 1/tau cells one cell is a large branch.
 - `cic_2018_broken`: the IPs are in one file only, and the times are on 12 hours, read with `time_afternoon_before`
