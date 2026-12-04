@@ -41,7 +41,6 @@ from sklearn.decomposition import PCA
 from src.config import DatasetConfig
 from src.data import feature_cols
 from src.provenance import KEYS, TIME, concentration
-from src.quality import resolution_rows
 from src.report import Verdicts
 from stages.paths import (
     assignments_file,
@@ -50,7 +49,6 @@ from stages.paths import (
     points_columns_file,
     points_file,
     provenance_file,
-    read_classes,
     read_weights,
 )
 
@@ -59,7 +57,7 @@ MAP_MAX_POINTS = 20000  # most rows of a map
 CONFLICT_GROUPS = 10  # most label conflict groups in a region's detail
 # the settings each stage's tab shows, by stage, as its run's config set them
 HYPERPARAMETERS = {
-    "clean": ("min_class_count", "significant_digits"),
+    "clean": ("significant_digits",),
     "prepare": ("top_n",),
     "cells": ("min_rows", "max_sample_rows", "seed"),
     "quality_report": (
@@ -76,10 +74,9 @@ def clean(cfg: DatasetConfig) -> dict[str, Any]:
         cfg: The dataset.
 
     Returns:
-        run; params (_params); summary {n_raw, n_duplicate, n_rare,
-        n_kept, n_classes, n_constant}; classes [{label, n_read,
-        n_rows}] sorted by label;
-        dropped_classes [{label, n_rows}]; dropped_columns [column];
+        run; params (_params); summary {n_raw, n_duplicate, n_kept,
+        n_classes, n_constant}; classes [{label, n_read, n_rows}] sorted
+        by label; dropped_columns [column];
         features {num: [...], cat: [...]}; provenance [{key, column,
         n_read, n_empty, n_unparsable, n_values}] (the provenance_columns
         rows, none when the dataset names no provenance).
@@ -95,9 +92,6 @@ def clean(cfg: DatasetConfig) -> dict[str, Any]:
             "classes": sorted(
                 _rows(conn, "clean", "class_counts", run),
                 key=lambda r: r["label"],
-            ),
-            "dropped_classes": _rows(
-                conn, "clean", "dropped_classes", run, missing_ok=True
             ),
             "dropped_columns": [
                 row["column"]
@@ -455,10 +449,11 @@ def _params(
 ) -> dict[str, Any]:
     """Return HYPERPARAMETERS[stage] as the config of run set them.
 
-    A name is looked up in the dataset (min_class_count), then in the
+    A name is looked up in the dataset (significant_digits), then in the
     method, then in its groups (method.quality.tau); one the
     config lacks is left out. min_rows is no key of the config: it is
-    what the run's tau and confidence ask for (src.config.MethodConfig).
+    read from the cell_stats the run of stage cells logged, what its
+    tau, confidence and power asked for (src.config.MethodConfig).
     """
     (text,) = conn.execute(
         "SELECT config FROM runs WHERE id = ?", (run["id"],)
@@ -466,10 +461,12 @@ def _params(
     config = json.loads(text)
     method = config.get("method", {})
     places = [config, method, *(v for v in method.values() if isinstance(v, dict))]
-    quality = method.get("quality", {})
-    if {"tau", "confidence"} <= set(quality):
-        rows = resolution_rows(quality["tau"], quality["confidence"])
-        places.insert(0, {"min_rows": rows})
+    if stage == "cells":
+        logged = conn.execute(
+            "SELECT min_rows FROM cell_stats WHERE run_id = ?", (run["id"],)
+        ).fetchone()
+        if logged is not None:
+            places.insert(0, {"min_rows": logged[0]})
     found = {}
     for name in HYPERPARAMETERS[stage]:
         place = next((p for p in places if name in p), None)
@@ -831,13 +828,6 @@ def _where(
             return []
         raise
     return [{k: _json_value(r[k]) for k in r.keys() if k != "run_id"} for r in rows]
-
-
-def _classes(cfg: DatasetConfig) -> list[str]:
-    try:
-        return read_classes(cfg)
-    except FileNotFoundError as e:
-        raise LookupError(str(e)) from e
 
 
 def _space(cfg: DatasetConfig) -> np.ndarray:

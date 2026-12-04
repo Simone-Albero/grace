@@ -1,25 +1,28 @@
-"""Cells: each class cut into the smallest compact groups of rows a measure makes sense on.
+"""Cells: each class cut into the smallest compact groups of rows a test makes sense on.
 
-The cells are the units every defect is measured on (src.quality). They
-are as small as min_rows allows, the fewest rows a measure makes sense
-on, so that a defect touching a share of a cell's rows is not diluted in
-a larger group; the regions the report merges them into set its
-granularity, large where a class is uniform, small where it is not.
+The cells are the units every defect is counted on (src.quality). They
+are as small as min_rows allows, the fewest rows on which a test of a
+share reaches the power asked, so that a defect touching a share of a
+cell's rows is not diluted in a larger group; the regions the report
+merges them into set its granularity, large where a class is uniform,
+small where it is not.
 
 The rows of a class are its distinct rows, each counted once whatever
 its copies in the CSV: the copies are a defect of their own
-(duplicates), and no measure of a cell weighs them. A class is read on
-a uniform sample of its rows (graph.sample_rows, stage cells): the Ward
-tree is built on every sampled row, and the cut counts sampled rows.
-The tree is cut from the root: a node is split into its two children
-while it holds rows enough for two cells, until every node left is a
-cell; a branch with too few rows to be measured is left out, its rows
-joining the nearest cell. Every row that is not sampled joins the cell
-of its nearest sampled row (nearest_rows), to be counted only.
+(duplicates), and no measure of a cell weighs them. A class is read on a
+uniform sample of its rows in two halves (graph.sample_halves, stage
+cells): half A builds the structure, and its rows never judge it. The
+Ward tree is built on the rows of A, and the cut counts them. The tree
+is cut from the root: a node is split into its two children while it
+holds rows enough for two cells; a child with too few rows to be tested
+is no cell, its rows joining the nearest cell under its sibling, in the
+same branch. Every row outside A joins the cell of its nearest row of A
+(nearest_rows). A class with too few rows read for two halves of two
+cells is not cut (stage cells): one cell, judged on all its rows.
 
 The cut is the tree of the cells (CellTree): sibling cells are the most
-alike, so the report merges cells up this tree where no verdict they
-decide changes on the rows merged (merge_nodes).
+alike, so the report merges cells up this tree where no verdict of A
+contradicts another (merge_nodes).
 """
 
 from __future__ import annotations
@@ -35,8 +38,10 @@ __all__ = [
 
 from collections.abc import Hashable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
+from scipy.stats import fisher_exact
 from sklearn.neighbors import NearestNeighbors
 
 _NEAREST_ROWS = 100_000  # rows whose nearest sampled row is searched at once
@@ -149,21 +154,24 @@ def ward_tree(X: np.ndarray) -> WardTree:
 
 
 def class_cells(X: np.ndarray, min_rows: int) -> tuple[np.ndarray, CellTree]:
-    """Cut the sampled rows of one class into cells of min_rows to 2 · min_rows - 1 rows.
+    """Cut the rows of one class that build its structure (half A) into cells of at least min_rows rows.
 
     A Ward tree (ward_tree) is built on every row of X; each row joins
     its nearest row of X (itself, or an equal row before it), so a node
     holds the rows that join its leaves. From the root, a node of at
-    least 2 · min_rows rows is split into its two children; a child of
-    fewer than min_rows rows is left out, its rows joining the cell of
-    their nearest row in a cell, and the node goes on as its other
-    child. Every node left is a cell. A cell so holds fewer than
-    2 · min_rows rows, and the rows of the small branches left out
-    beside it; fewer than 2 · min_rows rows are one cell.
+    least 2 · min_rows rows is split into its two children. A child of
+    fewer than min_rows rows is no cell: the node goes on as its other
+    child, and once the cut is done the rows of the small child join the
+    cell of their nearest row among the cells under that sibling, so
+    they stay in the branch they come from. A child that holds no row
+    (copies of a row counted elsewhere, in a pile) is passed over the
+    same way. Every node left is a cell: at least min_rows rows, fewer
+    than 2 · min_rows but for the rows of the small children it took in
+    and for a leaf of the Ward tree holding a pile of equal points.
 
     Args:
-        X: The points of the sampled rows of the class (distinct rows),
-            float64, shape (m, d), m >= 1.
+        X: The points of the rows (distinct rows), float64, shape
+            (m, d), m >= 2 · min_rows.
         min_rows: The fewest rows of a cell, >= 1.
 
     Returns:
@@ -178,16 +186,19 @@ def class_cells(X: np.ndarray, min_rows: int) -> tuple[np.ndarray, CellTree]:
     size = held[stop] - held[start]  # the rows below each node
     sample_cell = np.full(m, -1, dtype=np.int64)
     parent, cell = [], []
+    absorbed = []  # (small child, its sibling): rows to pour within the branch
     stack = [(2 * m - 2, -1)]
     while stack:
         v, up = stack.pop()
         while v >= m and size[v] >= 2 * min_rows:
             a, b = tree.children[v - m]
-            small_a, small_b = size[a] < min_rows, size[b] < min_rows
-            if small_a and small_b:  # never: one child holds half the rows
-                break
-            if small_a or small_b:
-                v = b if small_a else a  # the small child is left out
+            if size[a] == 0 or size[b] == 0:  # inside a pile: no row to keep
+                v = b if size[a] == 0 else a
+                continue
+            if size[a] < min_rows or size[b] < min_rows:
+                small, big = (a, b) if size[a] < min_rows else (b, a)
+                absorbed.append((small, big))
+                v = big
                 continue
             parent.append(up)
             cell.append(-1)
@@ -199,36 +210,56 @@ def class_cells(X: np.ndarray, min_rows: int) -> tuple[np.ndarray, CellTree]:
         parent.append(up)
         cell.append(int(sample_cell.max()) + 1)
         sample_cell[leaves[start[v] : stop[v]]] = cell[-1]
-    labels = sample_cell[nearest]
-    left = np.flatnonzero(labels < 0)
-    if len(left):
-        kept = np.flatnonzero(sample_cell >= 0)
-        labels[left] = sample_cell[kept[nearest_rows(X[left], X[kept])]]
-    return labels, CellTree(
+    in_cut = sample_cell >= 0  # the rows of the cells, before any is poured
+    for small, big in absorbed:
+        rows = leaves[start[small] : stop[small]]
+        found = leaves[start[big] : stop[big]]
+        found = found[in_cut[found]]
+        sample_cell[rows] = sample_cell[found[nearest_rows(X[rows], X[found])]]
+    return sample_cell[nearest], CellTree(
         np.asarray(parent, dtype=np.int64), np.asarray(cell, dtype=np.int64)
     )
 
 
 def merge_nodes(
-    tree: CellTree, entries: Sequence[Mapping[Hashable, bool | None]]
+    tree: CellTree,
+    entries: Sequence[Mapping[Hashable, bool | None]],
+    counts: Sequence[Mapping[Hashable, tuple[Any, float]]],
+    alpha: float,
 ) -> np.ndarray:
-    """Merge the cells of a class into regions up its cut, where no decided verdict changes.
+    """Merge the cells of a class into regions up its cut, where no verdict contradicts another.
 
     Every node of the cut has a verdict on each entry (a defect against
-    a target): True, False or None (undecided), read on its own rows.
-    A cell is merged. An internal node is merged when its two children
-    are, and every verdict a child decides (True or False) is the same
-    on the node: a decided verdict that the node's rows turn undecided
-    or opposite stops the merge, for merging would dilute the very
-    share the child measures. A region is a merged node whose parent is
-    not merged (or the root, when merged): the largest branch whose
-    rows keep every verdict of its parts, named by its top node, and
-    its verdicts are the node's.
+    a target), read on its rows of A: True, False or None (undecided).
+    The verdict of an entry whose count is per column
+    (single_feature_cut) is that of its column of the most rows. A
+    subtree contradicts itself on an entry when a node of it, its top
+    included, is True and another False, or, per column, True on two
+    columns. A cell is merged. An internal node is merged when its two
+    children are, no entry contradicts itself in its subtree, and every
+    entry on which one child alone is True has the two children alike:
+    their shares do not differ by Fisher's exact test (two-sided,
+    p > alpha; per column, on the column of the True child). A True
+    child so joins only a sibling as defective as it, and merging never
+    dilutes it. An undecided verdict alone never stops a merge. A region
+    is a merged node whose parent is not merged (or the root, when
+    merged), named by its top node; its verdicts are read afterwards,
+    on rows outside A.
+
+    The verdicts and alpha are at the level of the test divided by the
+    nodes of the cut (src.report.judge): a surprise sets two children
+    apart only when it would stay one among all the nodes, so that a
+    class whose share lies near a threshold is not split by chance.
 
     Args:
         tree: The cut of the class (class_cells).
         entries: Per node of the cut, in its order, the verdict of every
-            entry (the raw ones: no defect hides another).
+            entry on its rows of A (the raw ones: no defect hides
+            another).
+        counts: Per node and entry, (x, n) on its rows of A: n the
+            rows, x those with the property (an array over the columns
+            for an entry per column).
+        alpha: The level of the test between siblings, in (0, 0.5).
 
     Returns:
         The region of every cell, indexed by cell: the index in the cut
@@ -242,16 +273,29 @@ def merge_nodes(
     for v in range(k):
         if parent[v] >= 0:
             children[parent[v]].append(v)
+    yes: list[dict[Hashable, set]] = [{} for _ in range(k)]  # columns of a True
+    no: list[set] = [set() for _ in range(k)]  # entries with a False
     merged = np.zeros(k, dtype=bool)
     for v in range(k - 1, -1, -1):  # children after their parent
+        for entry, value in entries[v].items():
+            if value is True:
+                yes[v].setdefault(entry, set()).add(_column(counts[v][entry][0]))
+            elif value is False:
+                no[v].add(entry)
+        for c in children[v]:
+            for entry, columns in yes[c].items():
+                yes[v].setdefault(entry, set()).update(columns)
+            no[v] |= no[c]
         if node_cell[v] >= 0:
             merged[v] = True
             continue
-        merged[v] = all(merged[c] for c in children[v]) and all(
-            entries[v].get(entry) == value
-            for c in children[v]
-            for entry, value in entries[c].items()
-            if value is not None
+        merged[v] = (
+            all(merged[c] for c in children[v])
+            and not any(len(cols) > 1 or e in no[v] for e, cols in yes[v].items())
+            and all(
+                _alike(children[v], entry, entries, counts, alpha)
+                for entry in entries[v]
+            )
         )
     region_of_node = np.full(k, -1, dtype=np.int64)
     for v in range(k):  # a parent before its children
@@ -262,6 +306,32 @@ def merge_nodes(
     region = np.empty(int(leaf.sum()), dtype=np.int64)
     region[node_cell[leaf]] = region_of_node[leaf]
     return region
+
+
+def _column(x: Any) -> int | None:
+    """Return the column of the most rows of a count per column, None for a count."""
+    return int(np.argmax(x)) if np.ndim(x) else None
+
+
+def _alike(
+    pair: list[int],
+    entry: Hashable,
+    entries: Sequence[Mapping[Hashable, bool | None]],
+    counts: Sequence[Mapping[Hashable, tuple[Any, float]]],
+    alpha: float,
+) -> bool:
+    """Return whether two siblings pass the test of a lone True child on an entry."""
+    a, b = pair
+    if (entries[a].get(entry) is True) == (entries[b].get(entry) is True):
+        return True
+    top = a if entries[a].get(entry) is True else b
+    (xa, na), (xb, nb) = counts[a][entry], counts[b][entry]
+    j = _column(counts[top][entry][0])
+    if j is not None:
+        xa, xb = xa[j], xb[j]
+    xa, xb = int(round(float(xa))), int(round(float(xb)))
+    table = [[xa, int(na) - xa], [xb, int(nb) - xb]]
+    return fisher_exact(table).pvalue > alpha
 
 
 def _squared_distances(X: np.ndarray, a: int) -> np.ndarray:

@@ -258,9 +258,8 @@ function renderData(data) {
   fill("sp-tiles",
     tile("CSV rows read", num(s.n_raw)),
     tile("copies", num(s.n_duplicate), `${pct(s.n_duplicate / s.n_raw)} of the CSV rows`),
-    tile("distinct rows kept", num(s.n_kept),
-      `${num(s.n_rare)} in rare classes`),
-    tile("classes", num(s.n_classes), `${data.dropped_classes.length} dropped`),
+    tile("distinct rows kept", num(s.n_kept)),
+    tile("classes", num(s.n_classes)),
     features);
   const top = Math.max(...data.classes.map((c) => c.n_rows), 1);
   fill("sp-classes", table(
@@ -272,12 +271,11 @@ function renderData(data) {
       num(c.n_read),
       num(c.n_read - c.n_rows),
     ])));
-  fill("sp-dropped", data.dropped_classes.map((c) => h("span", { class: "chip" }, `${c.label} (${num(c.n_rows)})`)));
   fill("sp-constant", data.dropped_columns.map((c) => h("span", { class: "chip" }, c)));
   sortable($("sp-provenance"), [
     { key: "key", label: "key", text: true },
     { key: "column", label: "column", text: true },
-    { key: "n_read", label: "CSV rows", format: num, help: "rows of the CSV of the kept classes, copies included" },
+    { key: "n_read", label: "CSV rows", format: num, help: "rows of the CSV, copies included" },
     { key: "n_empty", label: "empty", format: (v) => flagged(num(v), v > 0) },
     { key: "n_unparsable", label: "not a time", format: (v, r) => (r.key === "time" ? flagged(num(v), v > 0) : "–"),
       help: "times that time_format does not read: unknown, as the empty ones" },
@@ -993,9 +991,9 @@ const DEFINITION = {
     "apart from their nearest rival row of that class by one column, the same for them all: that column carries at " +
     "least half of their squared distance to it. A model can tell the two classes by it there, though it need not; " +
     "whether it is an artefact or a legitimate signal takes the provenance or the domain",
-  low_variability: "it lies in a branch of its class's tree that holds at least τ of the class's CSV rows and is no " +
-    "more spread than the typical leaf (the median over the classes of each class's median leaf): many rows in " +
-    "the room of a few, near copies of one flow",
+  low_variability: "it has little variety within: at least τ of its distinct rows, beyond the error of sampling, " +
+    "have a near copy in their class, a row equal to them once numbers are rounded to a few significant digits. The " +
+    "variety is measured at the precision of the data, not against other cells",
 };
 
 /** The other words of the quality tab, one line each. */
@@ -1124,8 +1122,7 @@ function why(r, missingOf) {
     single_feature_cut: () => [colName(r.cut_columns[0]?.[0] ?? "?"),
       ` alone sets ${pct(r.cut_share)} of its rows apart from the rows of ${r.cut_class} next to them` +
       (r.single_feature_cut_with.length > 1 ? ` (against ${r.single_feature_cut_with.join(", ")})` : "")],
-    low_variability: () => `in ${pct(r.low_variability_share)} of its class, spread ` +
-      `${dec(r.low_variability_ratio, 2)} times the typical leaf`,
+    low_variability: () => `${pct(r.low_variability_share)} of its distinct rows have a near copy`,
   };
   return h("div", { class: "why" }, r.defects.map((d) => h("div", {}, diagnosisChip(d), " ", found[d]())));
 }
@@ -1212,7 +1209,6 @@ async function drawDetail() {
   const row = last.quality.regions.find((r) => r.region === state.region);
   card.hidden = row == null;
   if (row == null) return;
-  const tau = last.quality.stats.tau;
   const close = h("button", { class: "chip close", type: "button", title: "close the detail" }, "close");
   close.onclick = () => selectCell(null);
   fill("qr-detail-title", `Cell ${row.region} · ${row.class}`, close);
@@ -1252,7 +1248,7 @@ async function drawDetail() {
     minority_overlap: () => evidence("minority_overlap", featureDeltas(profile, label.slice(0, RIVAL_COLUMNS))),
     majority_overlap: () => evidence("majority_overlap", featureDeltas(profile, overlap.slice(0, RIVAL_COLUMNS))),
     single_feature_cut: () => evidence("single_feature_cut", cutTable(row)),
-    low_variability: () => evidence("low_variability", branchTable(row, last.quality.stats, tau)),
+    low_variability: () => null, // its share is in the head
   };
   fill("qr-evidence", row.defects.map((x) => parts[x]()).filter(Boolean));
   const rivals = rivalClasses(d);
@@ -1293,21 +1289,6 @@ function featureDeltas(profile, rivals) {
     })));
   return h("div", { class: "table-wrap" },
     h("table", { class: "deltas" }, h("thead", {}, head), h("tbody", {}, numeric, categorical)));
-}
-
-/**
- * The widest branch of its class the cell lies in that has low_variability: its share of the class's CSV rows, and its
- * variance over the reference, the variance of the typical leaf (the median over the classes of each class's median
- * leaf).
- * @param {object} row its quality_regions row
- * @param {object} stats the quality_stats row
- * @param {number} tau
- */
-function branchTable(row, stats, tau) {
-  return h("div", { class: "table-wrap" }, table(
-    ["share of its class in the branch", "variance of the branch over the reference", "reference", "τ"],
-    [[pct(row.low_variability_share), dec(row.low_variability_ratio, 3), dec(stats.low_variability_reference, 4),
-      String(tau)]]));
 }
 
 /**

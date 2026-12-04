@@ -23,7 +23,7 @@ import yaml
 
 from src.data import DUPLICATES
 from src.provenance import KEYS, TIME
-from src.quality import resolution_rows
+from src.quality import min_rows
 
 CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"
 DATASET_DIR = CONFIG_DIR / "datasets"
@@ -36,11 +36,15 @@ class CellsConfig:
 
     Attributes:
         max_sample_rows: The most distinct rows of a class the method
-            reads, a uniform sample of them (graph.sample_rows): its Ward
-            tree is built on them and every share is read on them; every
-            other row is a candidate nearest row of the rows read, and
-            joins the cell of its nearest sampled row to be counted.
-            None reads every row: the exact method.
+            reads, a uniform sample of them in two halves
+            (graph.sample_halves): half A builds the class's cells and
+            regions, half B judges the entries whose property is
+            searched among the rows (the nearest rows of a row read);
+            every other row is a candidate nearest row of the rows read,
+            joins the cell of its nearest row of A, and judges the
+            entries whose property every row has. None reads every row;
+            else at least 4 · min_rows, so that a class read on a sample
+            is cut.
     """
 
     max_sample_rows: int | None
@@ -51,17 +55,28 @@ class QualityConfig:
     """The defects of the cells and of their regions (`src.quality`).
 
     Attributes:
-        tau: The share of a cell's rows that may be confused with a
-            rival class, in (0, 0.5]: the one threshold of the report.
-        confidence: The level of the interval around every measure of a
-            cell, in (0.5, 1): a cell has a defect when the measure is
-            past its threshold beyond the error of sampling, has none
-            when it is short of it beyond that error, and is undecided
-            otherwise.
+        tau: The smallest share of a region's rows with a defect worth
+            reporting, in (0, 0.5]: the one threshold of the report, with
+            one half, the majority.
+        confidence: The level of the report, in (0.5, 1): every share is
+            tested against its threshold by one-sided exact tests at
+            alpha = 1 - confidence (quality.share_test), and the
+            verdicts of the regions keep the expected share of false
+            ones at most q = 1 - confidence over the dataset
+            (quality.false_discovery).
+        power: The power asked of a test on the rows of a cell at a
+            share tau past a threshold, in (0, 1): it sizes the cells
+            (quality.min_rows), so it is the one parameter of the cut
+            beside tau and the confidence.
+        near_copy_digits: The significant digits a number is rounded to
+            when two rows of a class are compared as near copies
+            (quality.near_copies, low_variability), in [1, 17].
     """
 
     tau: float
     confidence: float
+    power: float
+    near_copy_digits: int
 
 
 @dataclass(frozen=True)
@@ -78,16 +93,17 @@ class MethodConfig:
 
     @property
     def min_rows(self) -> int:
-        """The fewest distinct rows of a cell, the one limit of the cut.
+        """The fewest rows of A of a cell, the one limit of the cut.
 
-        The rows on which a share tau away from a threshold of the
-        report, tau or one half, is decided against it
-        (`quality.resolution_rows`): a cell is then undecided only
-        within tau of a threshold. It is so no choice of its own, but
-        what tau and the confidence ask for, about z² / (4 tau²) (68
-        rows at tau 0.1 and 0.95).
+        The fewest rows on which the exact test of a share reaches the
+        power asked at a share tau past a threshold of the report, tau
+        or one half, on every number of rows a cell can hold
+        (`quality.min_rows`): no choice of its own, but what tau, the
+        confidence and the power ask for (85 rows at tau 0.1, 0.95 and
+        power 0.5).
         """
-        return resolution_rows(self.quality.tau, self.quality.confidence)
+        q = self.quality
+        return min_rows(q.tau, q.confidence, q.power)
 
 
 @dataclass(frozen=True)
@@ -145,7 +161,6 @@ class DatasetConfig:
         label_col: The class column.
         num_cols: The numeric columns.
         cat_cols: The categorical columns.
-        min_class_count: Classes with fewer rows are dropped.
         top_n: The most frequent values of a categorical column with
             their own one-hot slot; the others share one.
         significant_digits: The significant digits every number is
@@ -165,7 +180,6 @@ class DatasetConfig:
     label_col: str
     num_cols: tuple[str, ...]
     cat_cols: tuple[str, ...]
-    min_class_count: int
     top_n: int
     significant_digits: int | None
     seed: int
@@ -207,15 +221,24 @@ def _validate_method(method: MethodConfig) -> None:
     cells, quality = method.cells, method.quality
     rows = cells.max_sample_rows
     _check(
-        rows is None or rows >= 1,
-        f"cells.max_sample_rows must be >= 1 or null, got {rows}",
-    )
-    _check(
         0 < quality.tau <= 0.5, f"quality.tau must be in (0, 0.5], got {quality.tau}"
     )
     _check(
         0.5 < quality.confidence < 1,
         f"quality.confidence must be in (0.5, 1), got {quality.confidence}",
+    )
+    _check(
+        0 < quality.power < 1, f"quality.power must be in (0, 1), got {quality.power}"
+    )
+    digits = quality.near_copy_digits
+    _check(
+        isinstance(digits, int) and 1 <= digits <= 17,
+        f"quality.near_copy_digits must be in [1, 17], got {digits}",
+    )
+    least = 4 * method.min_rows
+    _check(
+        rows is None or rows >= least,
+        f"cells.max_sample_rows must be >= 4 · min_rows = {least} or null, got {rows}",
     )
 
 
@@ -310,7 +333,6 @@ def load_config(dataset: str, method: str = "default") -> DatasetConfig:
         label_col=raw["label_col"],
         num_cols=tuple(raw["num_cols"] or ()),
         cat_cols=tuple(raw["cat_cols"] or ()),
-        min_class_count=raw["min_class_count"],
         top_n=raw["top_n"],
         significant_digits=digits,
         seed=raw["seed"],

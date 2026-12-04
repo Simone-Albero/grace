@@ -1,4 +1,4 @@
-"""Stage clean: read the raw rows, drop duplicates, rare classes and constant columns."""
+"""Stage clean: read the raw rows, drop duplicates and constant columns."""
 
 from __future__ import annotations
 
@@ -31,7 +31,6 @@ from src.data import (
     feature_cols,
     group_copies,
     header_rows,
-    rare_classes,
     read_numbers,
     row_key,
     unparsable_cells,
@@ -195,15 +194,13 @@ def _write_parts(
     codes: np.ndarray,
     folder: Path,
 ) -> _Parts:
-    """Read every CSV again, in streaming, for the rows kept only, and write them one CSV at a time.
+    """Read every CSV again, in streaming, for the first copy of each distinct row, and write them one CSV at a time.
 
     Args:
         sizes: Per file, its rows read (without its header lines).
         first: The positions, among the rows read, of the rows of the
-            data file (the first copy of each kept distinct row),
-            ascending.
-        row: Per row read, its row of the data file, -1 when it is not
-            kept.
+            data file (the first copy of each distinct row), ascending.
+        row: Per row read, its row of the data file.
         copies: Per row of the data file, its copies (DUPLICATES).
         codes: Per row of the data file, its class code (LABEL).
         folder: Where the parts are written.
@@ -250,14 +247,12 @@ def _write_parts(
         )
         if origin:
             of_file = row[start : start + n]
-            kept = np.flatnonzero(of_file >= 0)
-            found = rows.filter(among(kept)).select(origin)
-            found = found.collect(engine="streaming")
+            found = rows.select(origin).collect(engine="streaming")
             if _UNREAD_TIME in found.columns:
                 unread += int(found[_UNREAD_TIME].sum())
             provenance.append(folder / f"provenance_{i:05d}.parquet")
             found.select(
-                pl.Series("row", of_file[kept]),
+                pl.Series("row", of_file),
                 *(pl.col(f"{_ORIGIN}{key}").alias(key) for key in keys),
             ).write_parquet(provenance[-1])
         start, offset = start + n, end
@@ -271,7 +266,7 @@ def _write_parts(
 
 
 def run(cfg: DatasetConfig, conn: sqlite3.Connection, run_id: int) -> None:
-    """Read the CSV, drop duplicates, rare classes and constant columns.
+    """Read the CSV, drop duplicates and constant columns.
 
     The rows are never held whole: the CSVs are read twice, in
     streaming, first for the keys and class of every row, then for the
@@ -286,11 +281,11 @@ def run(cfg: DatasetConfig, conn: sqlite3.Connection, run_id: int) -> None:
     data.row_key of every row: the key of the row equal on every
     column, the label and UNPARSABLE included but not the provenance,
     and the key of its features alone -> data.group_copies (a distinct
-    row, with DUPLICATES = its copies, 1 when unique) ->
-    data.rare_classes(min_class_count), on the distinct rows, dropped ->
-    classes sorted, label_col replaced by its code in LABEL ->
-    data.conflict_groups of the kept distinct rows -> read again: the
-    first copy of each distinct row kept, written one CSV at a time ->
+    row, with DUPLICATES = its copies, 1 when unique) -> classes sorted,
+    label_col replaced by its code in LABEL (every class is kept,
+    however few its rows) -> data.conflict_groups of the distinct rows
+    -> read again: the first copy of each distinct row, written one CSV
+    at a time ->
     data.constant_columns of num_cols and cat_cols (on up to two
     distinct values of each column of each file), dropped ->
     data.unparsable_cells of the kept rows and columns. No row is
@@ -300,14 +295,14 @@ def run(cfg: DatasetConfig, conn: sqlite3.Connection, run_id: int) -> None:
     Writes to output_dir: data.parquet (the kept num_cols as read, then
     DUPLICATES, the weight of the row and no feature, then the kept
     cat_cols as read, then LABEL as class code; row order = the CSV's
-    order of first copies among the kept rows, so a row's position is
+    order of first copies, so a row's position is
     its id everywhere downstream),
     classes.json (the names, indexed by code), unparsable.parquet (row of
     data.parquet, column: the cells whose text was not a number),
     conflicts.parquet (row of data.parquet, group: the rows equal on
     every feature to a row of another class, data.conflict_groups),
     provenance.parquet (with cfg.provenance, else removed: one row per
-    row of the CSV that is a copy of a kept row, in reading order, so
+    row of the CSV, in reading order, so
     the copies of a row each keep their own: row, the row of
     data.parquet it is a copy of, then the configured keys of
     provenance.KEYS (Categorical, as read, null when empty) and
@@ -315,11 +310,9 @@ def run(cfg: DatasetConfig, conn: sqlite3.Connection, run_id: int) -> None:
     time_format)).
 
     Logs: clean_summary (one row: n_raw, n_duplicate (copies dropped),
-    n_rare (distinct rows of rare classes), n_kept, n_classes,
-    n_constant; n_kept = n_raw - n_duplicate - n_rare; then n_empty,
-    n_unparsable, n_nan, n_inf: the cells of the CSV rows read, by
-    kind), dropped_classes (label, n_rows: distinct),
-    dropped_columns (column), class_counts (label, n_read: the CSV
+    n_kept, n_classes, n_constant; n_kept = n_raw - n_duplicate; then
+    n_empty, n_unparsable, n_nan, n_inf: the cells of the CSV rows
+    read, by kind), dropped_columns (column), class_counts (label, n_read: the CSV
     rows read, n_rows: the distinct rows kept), features (column, kind "num"
     | "cat": the kept ones), sources (file, n_read: its rows read,
     n_header: its repeated header lines dropped; one row per CSV, in
@@ -331,8 +324,8 @@ def run(cfg: DatasetConfig, conn: sqlite3.Connection, run_id: int) -> None:
 
     Raises:
         FileNotFoundError: When cfg.path matches no file.
-        ValueError: When a configured column is missing from a CSV, a
-            row has no label, or no class survives.
+        ValueError: When a configured column is missing from a CSV, or
+            a row has no label.
     """
     print(f"[clean] reading {cfg.path}", flush=True)
     index = _index(cfg)
@@ -340,27 +333,20 @@ def run(cfg: DatasetConfig, conn: sqlite3.Connection, run_id: int) -> None:
     if n_unlabelled:
         raise ValueError(f"{n_unlabelled} rows of {cfg.path} have no {cfg.label_col}")
     copies = group_copies(index.keys)
-    labels = index.labels.gather(copies.first)
-    rare = rare_classes(labels, cfg.min_class_count)
-    common = ~labels.is_in(rare).to_numpy()
-    if not common.any():
-        raise ValueError(f"no class has min_class_count={cfg.min_class_count} rows")
-    kept_labels = labels.filter(pl.Series(common)).cast(pl.String)
-    classes = sorted(kept_labels.unique().to_list())
-    codes = kept_labels.replace_strict(
+    labels = index.labels.gather(copies.first).cast(pl.String)
+    classes = sorted(labels.unique().to_list())
+    codes = labels.replace_strict(
         {name: code for code, name in enumerate(classes)}, return_dtype=pl.Int64
     ).to_numpy()
-    first = copies.first[common]
+    first = copies.first
     groups = conflict_groups(index.conflict_keys[first], codes)
-    row = np.where(common, np.cumsum(common) - 1, -1)[copies.group]
     sizes = [int(source["n_read"]) for source in index.sources]
     folder = cfg.output_dir / _PARTS
     shutil.rmtree(folder, ignore_errors=True)
-    parts = _write_parts(cfg, sizes, first, row, copies.copies[common], codes, folder)
+    parts = _write_parts(cfg, sizes, first, copies.group, copies.copies, codes, folder)
 
     n_raw, n_distinct = len(copies.group), len(copies.first)
     n_duplicate = n_raw - n_distinct
-    n_rare = n_distinct - int(common.sum())
     constant_cols = constant_columns(parts.witnesses, [*cfg.num_cols, *cfg.cat_cols])
     features = feature_cols(
         [c for c in [*cfg.num_cols, *cfg.cat_cols] if c not in constant_cols],
@@ -368,8 +354,8 @@ def run(cfg: DatasetConfig, conn: sqlite3.Connection, run_id: int) -> None:
         cfg.cat_cols,
     )
     print(
-        f"[clean] {n_raw} rows, {n_duplicate} duplicates, {n_rare} in "
-        f"{len(rare)} rare classes, {len(constant_cols)} constant columns, "
+        f"[clean] {n_raw} rows, {n_duplicate} duplicates, "
+        f"{len(constant_cols)} constant columns, "
         f"{int(groups.max()) + 1} groups of label conflicts",
         flush=True,
     )
@@ -397,8 +383,7 @@ def run(cfg: DatasetConfig, conn: sqlite3.Connection, run_id: int) -> None:
     print(f"[clean] saved {n_kept} rows", flush=True)
 
     raw_counts = _counts(index.labels)
-    distinct_counts = _counts(labels)
-    kept_counts = _counts(kept_labels)
+    kept_counts = _counts(labels)
     db.log_table(
         conn,
         run_id,
@@ -407,19 +392,12 @@ def run(cfg: DatasetConfig, conn: sqlite3.Connection, run_id: int) -> None:
             {
                 "n_raw": n_raw,
                 "n_duplicate": n_duplicate,
-                "n_rare": n_rare,
                 "n_kept": n_kept,
                 "n_classes": len(classes),
                 "n_constant": len(constant_cols),
                 **{f"n_{kind}": index.kinds[kind] for kind in KINDS},
             }
         ],
-    )
-    db.log_table(
-        conn,
-        run_id,
-        "dropped_classes",
-        [{"label": label, "n_rows": distinct_counts[label]} for label in rare],
     )
     db.log_table(
         conn,

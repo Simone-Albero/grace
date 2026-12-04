@@ -51,7 +51,6 @@ provenance:  # where each CSV row comes from, a feature only for the destination
   dst_ip: IPV4_DST_ADDR
   dst_port: L4_DST_PORT
 
-min_class_count: 50  # classes with fewer rows are dropped
 top_n: 32  # most frequent values of a categorical column with their own one-hot slot; the others share one
 seed: 42
 output_dir: resources/processed/bot_iot_v2

@@ -2,10 +2,10 @@
 
 A dataset may not fit in memory, so its rows are never held whole: a
 row is first known by its key (row_key), two 64-bit hashes of its
-columns, from which its copies are grouped (group_copies), the rare
-classes found (rare_classes) and the rows equal on every feature under
-different labels (conflict_groups, on a second key without the label);
-only then are the rows kept read, one file at a time.
+columns, from which its copies are grouped (group_copies) and the rows
+equal on every feature under different labels found (conflict_groups,
+on a second key without the label); only then is the first copy of
+each distinct row read, one file at a time.
 """
 
 from __future__ import annotations
@@ -26,7 +26,6 @@ __all__ = [
     "feature_cols",
     "group_copies",
     "header_rows",
-    "rare_classes",
     "read_numbers",
     "round_significant",
     "row_key",
@@ -339,22 +338,6 @@ def group_copies(keys: np.ndarray) -> Copies:
     group = np.empty(n, dtype=np.int64)
     group[order] = number[run]
     return Copies(group=group, first=first[by_first], copies=copies[by_first])
-
-
-def rare_classes(labels: pl.Series, min_count: int) -> list[str]:
-    """Return the classes with fewer than min_count rows.
-
-    Args:
-        labels: The class of every distinct row.
-        min_count: The fewest rows a class keeps (a class with exactly
-            min_count rows stays).
-
-    Returns:
-        The rare classes, sorted.
-    """
-    counts = labels.value_counts()
-    rare = counts.filter(pl.col("count") < min_count)[:, 0]
-    return sorted(str(label) for label in rare.to_list())
 
 
 def conflict_groups(keys: np.ndarray, labels: np.ndarray) -> np.ndarray:
