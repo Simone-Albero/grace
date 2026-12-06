@@ -1,0 +1,98 @@
+# CIC-IDS2017 as originally released, the TrafficLabelling files (GeneratedLabelledFlows): the 2830743 flows of
+# MachineLearningCVE with Flow ID, Source/Destination IP and Port, Protocol and Timestamp, one CSV per capture day or
+# half day. Most column names start with a space, as written (quoted here); Fwd Header Length is written twice, the
+# second copy equal to the first (polars reads it as " Fwd Header Length_duplicated_0", left out). Not features, as on
+# cic_2018_broken: Flow ID, Source IP and Port, Destination IP, Timestamp (read as provenance; Destination Port is a
+# feature too), the columns that repeat others (Packet Length Variance, Average Packet Size, Avg Fwd/Bwd Segment Size,
+# Subflow *) and those CICFlowMeter leaves at zero (Bwd PSH Flags, Bwd URG Flags, the six bulk columns). The
+# WebAttacks file writes the dash of its three labels in cp1252, read as "Web Attack � ..." (U+FFFD, as
+# MachineLearningCVE writes it), and has 288602 lines of commas alone, which clean drops.
+name: cic_2017_broken
+path: resources/raw_data/cic_2017_original/*.csv  # a glob: every file, read in sorted order
+label_col: " Label"
+
+num_cols:
+  - " Flow Duration"
+  - " Total Fwd Packets"
+  - " Total Backward Packets"
+  - "Total Length of Fwd Packets"
+  - " Total Length of Bwd Packets"
+  - " Fwd Packet Length Max"
+  - " Fwd Packet Length Min"
+  - " Fwd Packet Length Mean"
+  - " Fwd Packet Length Std"
+  - "Bwd Packet Length Max"
+  - " Bwd Packet Length Min"
+  - " Bwd Packet Length Mean"
+  - " Bwd Packet Length Std"
+  - "Flow Bytes/s"
+  - " Flow Packets/s"
+  - " Flow IAT Mean"
+  - " Flow IAT Std"
+  - " Flow IAT Max"
+  - " Flow IAT Min"
+  - "Fwd IAT Total"
+  - " Fwd IAT Mean"
+  - " Fwd IAT Std"
+  - " Fwd IAT Max"
+  - " Fwd IAT Min"
+  - "Bwd IAT Total"
+  - " Bwd IAT Mean"
+  - " Bwd IAT Std"
+  - " Bwd IAT Max"
+  - " Bwd IAT Min"
+  - "Fwd PSH Flags"
+  - " Fwd URG Flags"
+  - " Fwd Header Length"
+  - " Bwd Header Length"
+  - "Fwd Packets/s"
+  - " Bwd Packets/s"
+  - " Min Packet Length"
+  - " Max Packet Length"
+  - " Packet Length Mean"
+  - " Packet Length Std"
+  - "FIN Flag Count"
+  - " SYN Flag Count"
+  - " RST Flag Count"
+  - " PSH Flag Count"
+  - " ACK Flag Count"
+  - " URG Flag Count"
+  - " CWE Flag Count"
+  - " ECE Flag Count"
+  - " Down/Up Ratio"
+  - "Init_Win_bytes_forward"
+  - " Init_Win_bytes_backward"
+  - " act_data_pkt_fwd"
+  - " min_seg_size_forward"
+  - "Active Mean"
+  - " Active Std"
+  - " Active Max"
+  - " Active Min"
+  - "Idle Mean"
+  - " Idle Std"
+  - " Idle Max"
+  - " Idle Min"
+
+cat_cols:
+  - " Destination Port"  # the service a flow targets: as in DataBadSmells, a feature (and provenance)
+  - " Protocol"
+
+# Where each CSV row comes from. The times are local (UTC-3: cic_2017, in UTC, is 3 hours ahead) on 12 hours without
+# AM/PM, and the capture holds 08-17 local, so an hour 1-7 is of the afternoon. Monday writes the seconds, the other
+# files the time to the minute: a time is read by the first format that reads it.
+provenance:
+  src_ip: " Source IP"
+  src_port: " Source Port"
+  dst_ip: " Destination IP"
+  dst_port: " Destination Port"
+  time: " Timestamp"
+  time_format: ["%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M"]
+  time_afternoon_before: 8
+
+significant_digits: 10  # Monday writes the decimals with up to 15 significant digits, the other files with 10: rounded
+                        #   to 10, the same flow written on two days is the same row
+
+top_n: 32  # most frequent values of a categorical column with their own one-hot slot; the others share one
+seed: 42
+output_dir: resources/processed/cic_2017_broken
+db_path: resources/processed/grace.db

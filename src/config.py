@@ -15,7 +15,7 @@ __all__ = [
 ]
 
 from collections.abc import Mapping
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Any
 
@@ -124,8 +124,11 @@ class ProvenanceConfig:
         dst_port: The column of the destination port.
         time: The column of the time of the row.
         time_format: The format of time's text (chrono's strftime, as
-            polars reads it, e.g. "%Y-%m-%d %H:%M:%S%.f"), set with time
-            and only with it.
+            polars reads it, e.g. "%Y-%m-%d %H:%M:%S%.f"), or several
+            (a list in the yaml), tried in order on every time, for
+            files that write it in different ways
+            (provenance.read_provenance); set with time and only with
+            it.
         time_afternoon_before: For a time written on 12 hours without AM
             or PM, the first hour of the morning the capture holds, in
             [1, 12]: an hour under it is of the afternoon and gets 12
@@ -138,7 +141,7 @@ class ProvenanceConfig:
     dst_ip: str | None = None
     dst_port: str | None = None
     time: str | None = None
-    time_format: str | None = None
+    time_format: str | tuple[str, ...] | None = None
     time_afternoon_before: int | None = None
 
     def columns(self) -> dict[str, str]:
@@ -277,6 +280,19 @@ def _provenance(raw: Mapping[str, Any] | None, path: Path) -> ProvenanceConfig |
         return None
     _check_keys(raw, ProvenanceConfig, path, prefix="provenance.")
     provenance = ProvenanceConfig(**raw)
+    formats = provenance.time_format
+    if isinstance(formats, list):
+        provenance = replace(provenance, time_format=tuple(formats))
+    _check(
+        formats is None
+        or (isinstance(formats, str) and bool(formats))
+        or (
+            isinstance(formats, list)
+            and bool(formats)
+            and all(isinstance(f, str) and f for f in formats)
+        ),
+        f"provenance.time_format must be a format or a list of formats in {path}",
+    )
     _check(
         bool(provenance.time) == bool(provenance.time_format),
         f"provenance.time and provenance.time_format go together in {path}",

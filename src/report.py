@@ -18,7 +18,7 @@ it.
 
 from __future__ import annotations
 
-__all__ = ["COUNTS", "FACTS", "Verdicts", "judge"]
+__all__ = ["COUNTS", "FACTS", "Verdicts", "cell_counts", "decide", "held", "judge"]
 
 import json
 from dataclasses import dataclass, fields
@@ -217,7 +217,7 @@ def judge(
     count = {key: summed(key) for key in COUNTS}
     extra = [key for key in (cells[0] if cells else {}) if key not in _MEASURED]
     origin = {key: summed(key) for key in extra}  # the provenance sums
-    cell_a, cell_j = _cell_counts(cells, rivals, shortcuts, code, columns)
+    cell_a, cell_j = cell_counts(cells, rivals, shortcuts, code, columns)
     node_a = _summed(cell_a, parent, node_cell)
     node_j = _summed(cell_j, parent, node_cell)
     conflict = _node_sets(
@@ -290,14 +290,14 @@ def judge(
                         ),
                     }
                 )
-    _decide(records, level)
+    decide(records, level)
     of_top: dict[int, list[dict[str, Any]]] = {}
     for r in records:
         of_top.setdefault(r["top"], []).append(r)
     regions = []
     for t, mine in of_top.items():
         found = {(r["defect"], r["target"]): r["final"] for r in mine}
-        own = _held(found)
+        own = held(found)
         row: dict[str, Any] = {
             "region": int(nodes[t]),
             "class": classes[node_class[t]],
@@ -370,8 +370,8 @@ def judge(
     stats = {
         "tau": tau,
         "confidence": confidence,
-        "alpha": alpha,
-        "q": level,
+        "alpha": round(alpha, 12),  # 1 - confidence without the residue of floats
+        "q": round(level, 12),
         "n_regions": len(regions),
         "n_uncut": sum(not v for v in cut.values()),
         "n_entries": len(records),
@@ -486,14 +486,29 @@ def _strongest(
 _CUT = ("cut_class", "cut_share", "cut_low", "cut_high", "cut_columns")
 
 
-def _cell_counts(
+def cell_counts(
     cells: list[dict[str, Any]],
     rivals: list[dict[str, Any]],
     shortcuts: list[dict[str, Any]],
     code: dict[str, int],
     columns: list[str],
 ) -> tuple[Counts, Counts]:
-    """Return the counts of every cell on its rows of A, and on its rows that judge (outside A)."""
+    """Return the counts of every cell on its rows of A, and on its rows that judge (outside A).
+
+    Args:
+        cells: The quality_cells rows, one per cell 0 to m - 1, in that
+            order (judge's).
+        rivals: The quality_rivals rows (judge's).
+        shortcuts: The quality_shortcuts rows (judge's).
+        code: The class code of every class name.
+        columns: The original columns, by index (judge's).
+
+    Returns:
+        The counts of every cell, shape (m, ...): on A (rows and read
+        both rows_a), and on the rows that judge (rows: all_rows -
+        rows_a; read: rows_b; a fact: <fact>_all - <fact>_a). A count
+        absent from a row is 0.
+    """
     m, n_classes = len(cells), len(code)
 
     def column(key: str) -> np.ndarray:
@@ -570,7 +585,7 @@ def _regions(
     return merge_nodes(tree, verdicts, found, alpha)
 
 
-def _decide(records: list[dict[str, Any]], level: float) -> None:
+def decide(records: list[dict[str, Any]], level: float) -> None:
     """Add to every record verdict_test, in_yes_family, p_yes_adj, p_no_adj and final.
 
     verdict_test is the verdict at level on the rows that judge, before
@@ -581,6 +596,12 @@ def _decide(records: list[dict[str, Any]], level: float) -> None:
     every record with a row that judges. final is True when in the yes
     family with a corrected p_yes at most level, False when the
     corrected p_no is, None (undecided) otherwise.
+
+    Args:
+        records: One per entry of every group judged together: p_yes,
+            p_no and n_judged (on the rows that judge), verdict_a (True,
+            False or None; None where there is no A). Changed in place.
+        level: alpha and q, 1 - confidence.
     """
     p_yes = np.array([r["p_yes"] for r in records], dtype=np.float64)
     p_no = np.array([r["p_no"] for r in records], dtype=np.float64)
@@ -620,16 +641,26 @@ _MEASURED = ("cell", "region", "class", *COUNTS, "n_duplicates", "conflict_with"
 # the columns of a quality_cells row that are no provenance sum
 
 
-def _held(found: dict) -> dict[str, set]:
-    """Return, per defect, the targets an entry has it against: majority_overlap not where minority_overlap."""
-    held: dict[str, set] = {d: set() for d in DEFECTS}
+def held(found: dict) -> dict[str, set]:
+    """Return, per defect, the targets an entry has it against: majority_overlap not where minority_overlap.
+
+    Args:
+        found: The final verdicts of one group (a region), by (defect,
+            target): True, False or None; target a class code, None for
+            a defect against no class.
+
+    Returns:
+        Per defect of DEFECTS, the targets of its entries with a yes
+        (None for a defect against no class); empty for none.
+    """
+    out: dict[str, set] = {d: set() for d in DEFECTS}
     for (d, target), value in found.items():
         if value is not True:
             continue
         if d == "majority_overlap" and found.get(("minority_overlap", target)) is True:
             continue
-        held[d].add(target)
-    return held
+        out[d].add(target)
+    return out
 
 
 def _node_sets(

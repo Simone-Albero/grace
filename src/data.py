@@ -19,6 +19,7 @@ __all__ = [
     "UNPARSABLE",
     "Copies",
     "Features",
+    "blank_rows",
     "conflict_groups",
     "constant_columns",
     "count_kinds",
@@ -131,6 +132,23 @@ def header_rows(columns: Sequence[str]) -> pl.Expr:
         A Boolean expression, True on a header row, never null.
     """
     return pl.all_horizontal(pl.col(c) == c for c in columns).fill_null(False)
+
+
+def blank_rows(columns: Sequence[str]) -> pl.Expr:
+    """Flag the rows that are empty on every column read.
+
+    Some CSVs carry blank lines written as separators alone (",,,"):
+    read as text, a row whose every cell is null. It is no row of the
+    dataset, as a repeated header is not. A row empty on some columns
+    only is data (its empty cells are counted by count_kinds).
+
+    Args:
+        columns: The columns read, at least one.
+
+    Returns:
+        A Boolean expression, True on a blank row, never null.
+    """
+    return pl.all_horizontal(pl.col(c).is_null() for c in columns)
 
 
 def read_numbers(

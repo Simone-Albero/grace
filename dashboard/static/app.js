@@ -278,7 +278,7 @@ function renderData(data) {
     { key: "n_read", label: "CSV rows", format: num, help: "rows of the CSV, copies included" },
     { key: "n_empty", label: "empty", format: (v) => flagged(num(v), v > 0) },
     { key: "n_unparsable", label: "not a time", format: (v, r) => (r.key === "time" ? flagged(num(v), v > 0) : "–"),
-      help: "times that time_format does not read: unknown, as the empty ones" },
+      help: "times that no format of time_format reads: unknown, as the empty ones" },
     { key: "n_values", label: "distinct values", format: num },
   ], data.provenance, { empty: "The dataset names no provenance columns (a provenance block in its yaml)." });
 }
@@ -293,9 +293,9 @@ function renderCells(data) {
   last.cellInfo = new Map(data.cells.map((c) => [c.cell, c]));
   fill("rg-params", paramTable(data.params));
   const sizes = new Map();
-  for (const c of data.cells) sizes.set(c.class, [...(sizes.get(c.class) ?? []), c.n_sampled]);
+  for (const c of data.cells) sizes.set(c.class, [...(sizes.get(c.class) ?? []), c.n_built]);
   const rows = data.classes.map((c) => {
-    const v = (sizes.get(c.class) ?? []).sort((a, b) => a - b);
+    const v = c.cut ? (sizes.get(c.class) ?? []).sort((a, b) => a - b) : [];
     return { ...c, median: v[Math.floor((v.length - 1) / 2)], min: v[0], max: v.at(-1) };
   });
   sortable($("rg-classes"), [
@@ -303,19 +303,23 @@ function renderCells(data) {
     { key: "n_read", label: "CSV rows", format: (v, r) => h("span", { title: `${num(r.n_rows)} distinct rows` }, num(v)),
       help: HELP.read },
     { key: "n_sampled", label: "rows read", format: num,
-      help: "the distinct rows the method reads, a uniform sample of at most max_sample_rows: the tree is built " +
-        "and every share is read on them; every other row joins the leaf of its nearest row read" },
-    { key: "n_cells", label: "leaves", format: num },
-    { key: "median", label: "rows read per leaf, median", format: num,
-      help: "the rows read of its leaves (lower median): from min_rows (the rows that decide a share τ away " +
-        "from τ or one half) to under twice it" },
-    { key: "max", label: "least – most", format: (v, r) => `${num(r.min)} – ${num(v)}`,
-      help: "the fewest and the most rows read of one of its leaves" },
+      help: "the distinct rows the method reads, a uniform sample of at most max_sample_rows, in two halves: half A " +
+        "builds the tree and its leaves, the other rows judge them; every row outside A joins the leaf of its nearest " +
+        "row of A" },
+    { key: "n_built", label: "rows of A", format: (v, r) => (r.cut ? num(v) : h("span", { class: "muted" }, "–")),
+      help: "half A: the rows read that build the tree; none in a class not cut" },
+    { key: "n_cells", label: "leaves", format: (v, r) => (r.cut ? num(v) : h("span", { title: TERMS["not cut"] }, "1 · not cut")) },
+    { key: "median", label: "rows of A per leaf, median", format: num,
+      help: "the rows of A of its leaves (lower median): at least min_rows, the fewest on which the test reaches the " +
+        "power asked at a share τ past τ or one half; more where a small child was poured in or a pile of equal " +
+        "rows cannot be split" },
+    { key: "max", label: "least – most", format: (v, r) => (v == null ? "–" : `${num(r.min)} – ${num(v)}`),
+      help: "the fewest and the most rows of A of one of its leaves" },
   ], rows, { onClick: (r) => selectClass(r.class), selected: (r) => r.class === state.cls, by: "n_read" });
   const classes = data.classes.map((c) => c.class);
   if (!classes.includes(state.cls)) { state.cls = classes[0]; state.node = null; }
   $("rg-class").replaceChildren(...data.classes.map((c) =>
-    h("option", { value: c.class }, `${c.class} · ${plural(c.n_cells, "leaf", "leaves")}`)));
+    h("option", { value: c.class }, `${c.class} · ${c.cut ? plural(c.n_cells, "leaf", "leaves") : "not cut"}`)));
   colorChoices(data.cells);
   drawClass();
 }
@@ -537,7 +541,8 @@ function nodeTip(n, t, closed = false) {
   const info = n.cell != null ? last.cellInfo.get(n.cell) : null;
   const judged = info?.region == null ? ""
     : ` · part of cell ${info.region} · ${info.defects.length ? info.defects.join(", ") : "no defect"}`;
-  return `${what} · ${num(n.n_read)} CSV rows · ${num(n.n_rows)} distinct${judged}${closed ? " · click to open" : ""}`;
+  const built = n.n_built > 0 ? ` · ${num(n.n_built)} of A` : "";
+  return `${what} · ${num(n.n_read)} CSV rows · ${num(n.n_rows)} distinct${built}${judged}${closed ? " · click to open" : ""}`;
 }
 
 /**
@@ -975,38 +980,54 @@ const DEFECTS = ["invalid_values", "duplicates", "label_conflict", "minority_ove
 const measuredDefects = () => DEFECTS.filter((d) => last.quality.stats[`share_${d}`] != null);
 const RIVAL_COLUMNS = 6; // most rival classes compared feature by feature, the highest rival share first
 
-/** What each defect means, one line: the glossary and the tooltip of its chips. */
+/**
+ * What each defect means, one line: the glossary and the tooltip of its chips. Every share is of the cell's distinct
+ * rows that judge it, and a defect holds beyond the error of sampling (glossary: verdict).
+ */
 const DEFINITION = {
-  invalid_values: "τ or more of its distinct rows hold an empty, unparsable, NaN or infinite value, beyond the error " +
-    "of sampling",
-  duplicates: "τ or more of its CSV rows repeat a row, label included, beyond the error of sampling (on its distinct " +
-    "rows): copies can fall on both sides of a train/test split",
-  label_conflict: "τ or more of its distinct rows are identical on every feature to a row of another class, beyond " +
-    "the error of sampling: no classifier can tell them apart",
-  minority_overlap: "against a rival class, its rival share is at least one half beyond the error of sampling: its " +
-    "class is the minority where it lies, as rows under a wrong label, or a true minority, would be",
-  majority_overlap: "against a rival class, its rival share is τ or more beyond the error of sampling, and it has no " +
+  invalid_values: "τ or more of its distinct rows hold an empty, unparsable, NaN or infinite value",
+  duplicates: "τ or more of its distinct rows have a copy in the CSV, label included: copies can fall on both sides " +
+    "of a train/test split. The share of its CSV rows that repeat a row is shown beside, with no verdict (a few rows " +
+    "hold most copies)",
+  label_conflict: "τ or more of its distinct rows are identical on every feature to a row of another class: no " +
+    "classifier can tell them apart",
+  minority_overlap: "against a rival class, at least one half of its rows are confused with it: its class is the " +
+    "minority where it lies, as rows under a wrong label, or a true minority, would be",
+  majority_overlap: "against a rival class, τ or more of its rows are confused with it, and it has no " +
     "minority_overlap against it: its class is the majority where it lies, but the rival is no stray",
-  single_feature_cut: "against a rival class, at least one half of its rows, beyond the error of sampling, are set " +
-    "apart from their nearest rival row of that class by one column, the same for them all: that column carries at " +
-    "least half of their squared distance to it. A model can tell the two classes by it there, though it need not; " +
-    "whether it is an artefact or a legitimate signal takes the provenance or the domain",
-  low_variability: "it has little variety within: at least τ of its distinct rows, beyond the error of sampling, " +
-    "have a near copy in their class, a row equal to them once numbers are rounded to a few significant digits. The " +
-    "variety is measured at the precision of the data, not against other cells",
+  single_feature_cut: "against a rival class, at least one half of its rows are set apart from their nearest row of " +
+    "that class by one column, the same for them all (the column of the most rows of half A): it carries at least " +
+    "half of their squared distance to it. A model can tell the two classes by it there, though it need not; whether " +
+    "it is an artefact or a legitimate signal takes the provenance or the domain",
+  low_variability: "it has little variety within: τ or more of its distinct rows have a near copy in their class, a " +
+    "row equal to them once numbers are rounded to near_copy_digits significant digits. The variety is measured at " +
+    "the precision of the data, not against other cells",
 };
 
 /** The other words of the quality tab, one line each. */
 const TERMS = {
-  "CSV rows": "the rows of the CSV, copies included, as a classifier is trained on them; every share is of them",
-  cell: "a branch of a class's tree (the cells tab), its leaves merged where no verdict they decide changes on " +
-    "their rows together; every verdict is read on all its rows",
-  "rival class": "another class holding the nearest row of another class to one of the cell's rows; the leaves " +
-    "that hold those rows are its rival leaves",
-  "rival share": "the share of a cell's rows whose nearest row in the whole dataset (itself left out) is of a " +
-    "rival class, nearer than its nearest own row (a row as near both is tied, not confused)",
-  undecided: "a measure within the error of sampling of its threshold, at the run's confidence: the cell neither has " +
-    "nor lacks the defect, and it never splits a cell from its neighbours",
+  "CSV rows": "the rows of the CSV, copies included, as a classifier is trained on them; the shares of the classes " +
+    "are of them",
+  "distinct rows": "the rows once their copies are dropped: every verdict counts them",
+  cell: "a branch of a class's tree (the cells tab), its leaves merged where no verdict of half A contradicts " +
+    "another (a yes and a no of one entry in the branch)",
+  "half A": "half of the rows read of a class, which builds its tree, leaves and cells: the rows that chose a cell " +
+    "never judge it",
+  "rows that judge": "the rows of a cell outside half A: those of half B for the overlaps and single_feature_cut " +
+    "(their nearest rows are searched for the rows read only), every row outside A for the other defects",
+  "not cut": "a class with fewer than 4 · min_rows rows read: one cell, chosen by no row, judged on all its rows",
+  "rival class": "another class. A row is confused with it when its nearest row of that class is nearer than its " +
+    "nearest own row (a row as near both is tied, not confused); the leaves holding those nearest rows are its rival " +
+    "leaves",
+  "rival share": "the share of a cell's rows that judge confused with a rival class, with its interval",
+  entry: "a defect against a target (a rival class for the overlaps and single_feature_cut, none for the others), " +
+    "with its threshold: τ, or one half for minority_overlap and single_feature_cut",
+  verdict: "yes, no or undecided: two one-sided exact binomial tests of the share of the rows that judge against " +
+    "the threshold, at α = 1 − confidence, their p-values corrected over every entry of the dataset (Benjamini and " +
+    "Hochberg): the expected share of false verdicts is at most 1 − confidence",
+  "verdict of A": "the same tests on half A, not corrected: they merge the leaves (at α over the nodes of the " +
+    "class's tree) and pick the entries that may be yes (the others are in the family of the no only)",
+  undecided: "a share within the error of sampling of its threshold: the cell neither has nor lacks the defect",
   "clear ratio": "the share of the CSV rows with none of the defects",
   "same flow": "a copy equal to another copy of its row on every provenance column too (addresses, ports, time): " +
     "the same flow written again, not a distinct flow that looks alike; read on the copies of the rows read with " +
@@ -1073,8 +1094,10 @@ function drawMatrix() {
     h("th", { class: "text" }, "class"), h("th", { title: HELP.read }, "CSV rows"),
     h("th", { title: TERMS["clear ratio"] }, "clear ratio"),
     measured.map((d) => h("th", { title: DEFINITION[d] }, colName(d))));
+  const uncut = (line) => (line.cls != null && !line.of.cut
+    ? h("span", { class: "muted", title: TERMS["not cut"] }, " · not cut") : null);
   const body = lines.map((line) => h("tr", { class: line.cls == null ? "total" : "" },
-    cell(line, null, line.name, `${line.name}: its ${plural(line.n_cells, "cell")}`),
+    cell(line, null, [line.name, uncut(line)], `${line.name}: its ${plural(line.n_cells, "cell")}`),
     h("td", {}, num(line.n_read)),
     cell(line, "none", share(line.of.share_no_defect), `the cells of ${line.name} without defects`),
     measured.map((d) => {
@@ -1113,10 +1136,12 @@ function why(r, missingOf) {
       r.rival_share == null ? "no defect · no rival measured" : `no defect · highest rival share ${dec(r.rival_share, 2)} (${r.rival_class})`);
   }
   const found = {
-    invalid_values: () => `${plural(r.missing_read, "CSV row")} with a null or invalid value, in ` +
-      some([...new Set((missingOf.get(r.region) ?? []).map((m) => m.column))]),
-    duplicates: () => `${pct(r.duplicates_share)} of its CSV rows are copies`,
-    label_conflict: () => `${plural(r.conflict_read, "CSV row")} identical to rows of ${r.conflict_with.join(", ")}`,
+    invalid_values: () => `${pct(r.invalid_values_share)} of its distinct rows (${plural(r.missing_read, "CSV row")}) ` +
+      `with a null or invalid value, in ${some([...new Set((missingOf.get(r.region) ?? []).map((m) => m.column))])}`,
+    duplicates: () => `${pct(r.duplicates_share)} of its distinct rows have a copy ` +
+      `(${pct(r.copies_share)} of its CSV rows are copies)`,
+    label_conflict: () => `${pct(r.label_conflict_share)} of its distinct rows (${plural(r.conflict_read, "CSV row")}) ` +
+      `identical to rows of ${r.conflict_with.join(", ")}`,
     minority_overlap: () => `inside ${r.minority_overlap_with.join(", ")} (highest rival share ${interval(r)})`,
     majority_overlap: () => `confused with ${r.majority_overlap_with.join(", ")} (highest ${interval(r)})`,
     single_feature_cut: () => [colName(r.cut_columns[0]?.[0] ?? "?"),
@@ -1127,9 +1152,11 @@ function why(r, missingOf) {
   return h("div", { class: "why" }, r.defects.map((d) => h("div", {}, diagnosisChip(d), " ", found[d]())));
 }
 
-/** A rival share with its interval: "0.42 (0.31–0.53)". @param {object} r a row with rival_share, _low and _high */
-const interval = (r) => (r.rival_share_low == null ? dec(r.rival_share, 2)
-  : `${dec(r.rival_share, 2)} (${dec(r.rival_share_low, 2)}–${dec(r.rival_share_high, 2)})`);
+/** A share with its interval, "0.42 (0.31–0.53)"; the share alone without one, "–" without a share. */
+const shareWithin = (v, low, high) => (v == null ? "–"
+  : low == null ? dec(v, 2) : `${dec(v, 2)} (${dec(low, 2)}–${dec(high, 2)})`);
+/** A rival share with its interval. @param {object} r a row with rival_share, _low and _high */
+const interval = (r) => shareWithin(r.rival_share, r.rival_share_low, r.rival_share_high);
 
 /** The filter line and the cells picked, the most CSV rows first, then the detail of state.region. */
 function drawCellList() {
@@ -1173,22 +1200,27 @@ function scrollUnderHeader(el) {
 }
 
 /**
- * The rival classes of a cell, one per class, each by the measure of its leaf of highest rival share among those kept, with
- * the rival leaves of that class of every leaf kept; the highest rival share first.
+ * The rival classes of a cell, one per class with a row of the cell confused with it: its rival share on the rows that
+ * judge (the share of its majority_overlap entry) with its interval, its rows confused and tied on A and on B summed
+ * over the leaves, and the rival leaves of that class of every leaf; the highest rival share first.
  * @param {object} d the detail of the cell (/quality/region)
- * @param {(rival: object) => boolean} [keep] the measures to look at
- * @returns {{class: string, here: number, cells: number[]}[]}
+ * @param {(rival: {class: string}) => boolean} [keep] the classes to look at
+ * @returns {{class: string, here: number|null, low: number|null, high: number|null, confused_a: number,
+ *   confused_b: number, tied_a: number, tied_b: number, cells: number[]}[]}
  */
 function rivalClasses(d, keep = () => true) {
-  const best = new Map(), cells = new Map();
+  const share = new Map(d.entries.filter((e) => e.defect === "majority_overlap").map((e) => [e.rival_class, e]));
+  const found = new Map();
   for (const r of d.rivals) {
-    const rival = { class: r.rival_class, here: r.rival_share };
-    if (!keep(rival)) continue;
-    cells.set(rival.class, new Set([...(cells.get(rival.class) ?? []), ...r.rival_cells]));
-    const was = best.get(rival.class);
-    if (was == null || (rival.here ?? -1) > (was.here ?? -1)) best.set(rival.class, rival);
+    if (!keep({ class: r.rival_class })) continue;
+    const e = share.get(r.rival_class);
+    const was = found.get(r.rival_class) ?? { class: r.rival_class, here: e?.share ?? null, low: e?.low ?? null,
+      high: e?.high ?? null, confused_a: 0, confused_b: 0, tied_a: 0, tied_b: 0, cells: new Set() };
+    for (const k of ["confused_a", "confused_b", "tied_a", "tied_b"]) was[k] += r[k];
+    for (const c of r.rival_cells) was.cells.add(c);
+    found.set(r.rival_class, was);
   }
-  return [...best.values()].map((r) => ({ ...r, cells: [...cells.get(r.class)] }))
+  return [...found.values()].map((r) => ({ ...r, cells: [...r.cells] }))
     .sort((a, b) => (b.here ?? -1) - (a.here ?? -1) || a.class.localeCompare(b.class));
 }
 
@@ -1212,16 +1244,20 @@ async function drawDetail() {
   const close = h("button", { class: "chip close", type: "button", title: "close the detail" }, "close");
   close.onclick = () => selectCell(null);
   fill("qr-detail-title", `Cell ${row.region} · ${row.class}`, close);
+  const cut = last.quality.classes.find((c) => c.class === row.class)?.cut;
+  const halves = cut ? `${num(row.rows_a)} of A, ${num(row.rows_b)} of B`
+    : h("span", { title: TERMS["not cut"] }, "class not cut: judged on all its rows");
   fill("qr-detail-head",
-    `${num(row.all_read)} CSV rows (${num(row.all_rows)} distinct, ${num(row.n_rows)} read) · `,
-    flagged(`${pct(row.duplicates_share)} copies`, row.defects.includes("duplicates")),
+    `${num(row.all_read)} CSV rows (${num(row.all_rows)} distinct, ${num(row.n_rows)} read: `, halves, ") · ",
+    flagged(`${pct(row.duplicates_share)} of the distinct rows with a copy`, row.defects.includes("duplicates")),
+    `, ${pct(row.copies_share)} of the CSV rows copies`,
     row.flow_n > 0 ? h("span", { title: `${num(row.flow_copies)} of ${num(row.flow_n)} copies of the rows read ` +
       "repeat another copy on every provenance column too (glossary: same flow)" },
       ` (${pct(row.flow_copies / row.flow_n)} the same flow)`) : "", " · ",
     row.defects.length ? chips(row.defects) : "no defect");
   $("qr-all").open = false;
   fill("qr-evidence", h("p", { class: "note" }, "loading…"));
-  for (const el of ["qr-map", "qr-rivals", "qr-provenance", "qr-provenance-time"]) fill(el);
+  for (const el of ["qr-map", "qr-entries", "qr-rivals", "qr-provenance", "qr-provenance-time"]) fill(el);
   const ds = encodeURIComponent(state.dataset);
   let d, profile;
   try {
@@ -1252,10 +1288,16 @@ async function drawDetail() {
   };
   fill("qr-evidence", row.defects.map((x) => parts[x]()).filter(Boolean));
   const rivals = rivalClasses(d);
+  const byHalf = (a, b) => (cut ? `${num(a)} · ${num(b)}` : num(b));
+  const halvesHelp = (what) => `its rows ${what}, of A · of B (all its rows read in a class not cut)`;
   sortable($("qr-rivals"), [
     { key: "class", label: "rival class", text: true, help: TERMS["rival class"] },
-    { key: "here", label: "rival share here", format: (v) => dec(v, 3), help: TERMS["rival share"] },
-  ], rivals, { empty: "No class was measured against it." });
+    { key: "here", label: "rival share", format: (v, r) => shareWithin(v, r.low, r.high), help: TERMS["rival share"] },
+    { key: "confused_b", label: "confused", format: (v, r) => byHalf(r.confused_a, v), help: halvesHelp("confused") },
+    { key: "tied_b", label: "tied", format: (v, r) => byHalf(r.tied_a, v),
+      help: `${halvesHelp("as near a row of the class as their nearest own row")}: read by no verdict` },
+  ], rivals, { empty: "No row of it is confused with or tied to another class." });
+  entryTable($("qr-entries"), d.entries, cut);
   drawCellProvenance(d, row);
   const involved = new Set([...label, ...overlap].map((r) => r.class));
   drawCellMap(row, d, rivals, involved.size ? involved : new Set(rivals.slice(0, 1).map((r) => r.class)), id);
@@ -1301,9 +1343,53 @@ function cutTable(row) {
   const lines = row.cut_columns.map(([column, share], i) => [colName(column), i === 0
     ? `${dec(share, 3)} (${dec(row.cut_low, 3)}–${dec(row.cut_high, 3)})` : dec(share, 3)]);
   return h("div", {},
-    h("p", { class: "note" }, `against ${row.cut_class}: the share of this cell's rows whose distance to their ` +
-      `nearest rival row of ${row.cut_class} one column carries (at least half of it), against one half`),
+    h("p", { class: "note" }, `against ${row.cut_class}: the share of this cell's rows that judge whose distance ` +
+      `to their nearest row of ${row.cut_class} one column carries (at least half of it), against one half`),
     h("div", { class: "table-wrap" }, table(["column", "rows set apart by it"], lines)));
+}
+
+/** The entries whose threshold is one half; the others' is τ. */
+const HALF = new Set(["minority_overlap", "single_feature_cut"]);
+/** A p-value: three decimals, "< 0.001" under, "–" out of a family. */
+const pValue = (v) => (v == null ? "–" : v < 0.001 ? "< 0.001" : dec(v, 3));
+/** A verdict, in bold when yes. */
+const verdictWord = (v) => (v == null ? "–" : v === "yes" ? h("b", { class: "over" }, v) : v);
+
+/**
+ * Every entry of a cell, as quality_report tested it: the counts on half A and on the rows that judge, the share of
+ * these with its interval (and, for the defects every row has, the share of all its rows), the p-values of the two
+ * tests before and after the correction over the dataset, and the three verdicts; in the order of DEFECTS.
+ * @param {HTMLElement} el container, replaced
+ * @param {object[]} entries the quality_entries rows of the cell
+ * @param {boolean} cut whether its class is cut (else it has no half A)
+ */
+function entryTable(el, entries, cut) {
+  const tau = last.quality.stats.tau;
+  const rows = entries.map((e) => ({ ...e, threshold: HALF.has(e.defect) ? 0.5 : tau,
+    target: e.rival_class == null ? null : e.column == null ? e.rival_class : `${e.rival_class} · ${e.column}` }));
+  sortable(el, [
+    { key: "defect", label: "defect", text: true, format: (v) => colName(v), help: TERMS.entry },
+    { key: "target", label: "against", text: true, format: (v) => v ?? "–",
+      help: "its rival class; for single_feature_cut, with the column of the most rows of half A" },
+    { key: "threshold", label: "threshold", format: (v) => dec(v, 2) },
+    { key: "x_a", label: "A", format: (v, r) => (cut ? `${num(v)} / ${num(r.n_a)}` : "–"),
+      help: "its rows with the property, of its rows of half A" },
+    { key: "n_judged", label: "judged", format: (v, r) => `${num(r.x_judged)} / ${num(v)}`,
+      help: `its rows with the property, of its rows that judge (${TERMS["rows that judge"]})` },
+    { key: "share", label: "share", format: (v, r) => shareWithin(v, r.low, r.high),
+      help: "the share of the rows that judge, with its interval at the run's confidence (Clopper–Pearson)" },
+    { key: "share_all", label: "of all rows", format: (v) => dec(v, 2),
+      help: "for the defects every row has, the share of all its distinct rows: a fact, not an estimate, as it holds " +
+        "the rows of A that chose the cell" },
+    { key: "p_yes", label: "p yes", format: pValue, help: "the p-value of the test that the share is past the threshold" },
+    { key: "p_no", label: "p no", format: pValue, help: "the p-value of the test that the share is short of it" },
+    { key: "p_yes_adj", label: "p yes corrected", format: pValue,
+      help: "corrected over the yes family (the entries A does not say no to): – out of it" },
+    { key: "p_no_adj", label: "p no corrected", format: pValue, help: "corrected over every entry with a row that judges" },
+    { key: "verdict_a", label: "verdict of A", text: true, format: (v) => v ?? "–", help: TERMS["verdict of A"] },
+    { key: "verdict_test", label: "test", text: true, help: "the verdict on the rows that judge at α, before the correction" },
+    { key: "verdict", label: "verdict", text: true, format: verdictWord, help: TERMS.verdict },
+  ], rows, { empty: "No entry." });
 }
 
 /** "YYYY-MM-DD HH:MM:SS → HH:MM:SS", the day written once when both times fall on it. */

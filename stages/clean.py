@@ -24,6 +24,7 @@ from src.data import (
     KINDS,
     LABEL,
     UNPARSABLE,
+    blank_rows,
     conflict_groups,
     constant_columns,
     count_kinds,
@@ -44,7 +45,9 @@ from stages.paths import (
     unparsable_file,
 )
 
-_HEADER = "__header__"
+_HEADER = "__header__"  # a header line the file repeats inside (data.header_rows)
+_BLANK = "__blank__"  # a line empty on every column read (data.blank_rows)
+_KEPT = ~pl.col(_HEADER) & ~pl.col(_BLANK)  # the rows of the dataset: neither
 _ORIGIN = "__provenance__"  # prefix of the provenance keys while the rows are read
 _UNREAD_TIME = "__unread_time__"  # a time that time_format does not read
 _POSITION = "__position__"  # the position of a row among the rows of its file
@@ -61,8 +64,9 @@ class _Index:
             alone (no label, no UNPARSABLE), uint64, shape (n, 2).
         labels: Per row read, its class (Categorical).
         kinds: The null and invalid cells of the rows read, by kind.
-        sources: Per file, its name, n_read (its rows read) and n_header
-            (its repeated header lines dropped).
+        sources: Per file, its name, n_read (its rows read), n_header
+            (its repeated header lines dropped) and n_blank (its blank
+            lines dropped).
     """
 
     keys: np.ndarray
@@ -95,8 +99,11 @@ def _scans(cfg: DatasetConfig) -> Iterator[tuple[Path, pl.LazyFrame]]:
     Each file is selected on the configured columns by name, so files
     of one dataset may differ in their other columns and in their
     order. The rows are as data.read_numbers returns them, then the
-    provenance (_origin_exprs) and _HEADER, True on a header line the
-    file repeats inside (data.header_rows).
+    provenance (_origin_exprs), _HEADER, True on a header line the
+    file repeats inside (data.header_rows), and _BLANK, True on a line
+    empty on every column read (data.blank_rows). The text is read as
+    UTF-8, a byte that is not replaced by U+FFFD (some releases write
+    a label in another encoding).
 
     A provenance column missing from a file is read as null in it (its
     rows' provenance is unknown), and named on the console.
@@ -108,7 +115,7 @@ def _scans(cfg: DatasetConfig) -> Iterator[tuple[Path, pl.LazyFrame]]:
     origin = cfg.provenance.columns() if cfg.provenance else {}
     extra = _origin_exprs(cfg)
     for file in csv_files(cfg.path):
-        scan = pl.scan_csv(file, infer_schema=False)
+        scan = pl.scan_csv(file, infer_schema=False, encoding="utf8-lossy")
         header = set(scan.collect_schema())
         missing = sorted(set(columns) - header)
         if missing:
@@ -117,7 +124,12 @@ def _scans(cfg: DatasetConfig) -> Iterator[tuple[Path, pl.LazyFrame]]:
         if absent:  # a file without them: its rows' provenance is unknown
             print(f"[clean] {file.name}: provenance read as null: {absent}", flush=True)
             scan = scan.with_columns(pl.lit(None, pl.String).alias(c) for c in absent)
-        flagged = scan.select(*columns, *extra, header_rows(columns).alias(_HEADER))
+        flagged = scan.select(
+            *columns,
+            *extra,
+            header_rows(columns).alias(_HEADER),
+            blank_rows(columns).alias(_BLANK),
+        )
         yield file, read_numbers(flagged, cfg.num_cols, cfg.significant_digits)
 
 
@@ -137,19 +149,27 @@ def _index(cfg: DatasetConfig) -> _Index:
             *row_key(features, CONFLICT_KEY),
             label,
             _HEADER,
+            _BLANK,
         )
         part = part.collect(engine="streaming")
         n_header = int(part[_HEADER].sum())
-        part = part.filter(~pl.col(_HEADER))
+        n_blank = int(part[_BLANK].sum())
+        part = part.filter(_KEPT)
         keys.append(part.select(KEY).to_numpy())
         conflict_keys.append(part.select(CONFLICT_KEY).to_numpy())
         labels.append(part[cfg.label_col])
-        kinds.update(
-            count_kinds(rows.filter(~pl.col(_HEADER)), cfg.num_cols, cfg.cat_cols)
+        kinds.update(count_kinds(rows.filter(_KEPT), cfg.num_cols, cfg.cat_cols))
+        sources.append(
+            {
+                "file": file.name,
+                "n_read": part.height,
+                "n_header": n_header,
+                "n_blank": n_blank,
+            }
         )
-        sources.append({"file": file.name, "n_read": part.height, "n_header": n_header})
         print(
-            f"[clean] {file.name}: {part.height} rows, {n_header} repeated headers",
+            f"[clean] {file.name}: {part.height} rows, {n_header} repeated headers, "
+            f"{n_blank} blank lines",
             flush=True,
         )
     return _Index(
@@ -220,7 +240,7 @@ def _write_parts(
     data, provenance, witnesses, unparsable, unread = [], [], [], [], 0
     start = offset = 0
     for i, ((_, rows), n) in enumerate(zip(_scans(cfg), sizes, strict=True)):
-        rows = rows.filter(~pl.col(_HEADER)).with_row_index(_POSITION)
+        rows = rows.filter(_KEPT).with_row_index(_POSITION)
         here = first[(first >= start) & (first < start + n)] - start
         part = rows.filter(among(here)).select(_compared(cfg))
         part = part.collect(engine="streaming")
@@ -229,16 +249,10 @@ def _write_parts(
             pl.Series(DUPLICATES, copies[offset:end]),
             pl.Series(LABEL, codes[offset:end], dtype=pl.Int64),
         )
-        witnesses.append(
-            pl.concat(
-                [
-                    part.select(columns)
-                    .unique(subset=[c], keep="first", maintain_order=True)
-                    .head(2)
-                    for c in columns
-                ]
-            )
-        )
+        # taken by position, so they own their memory: a head of unique() keeps
+        # every distinct row of its column alive, ten times the part per file
+        at = [part[c].arg_unique().head(2).to_numpy() for c in columns]
+        witnesses.append(part.select(columns)[np.concatenate(at)])
         marks = unparsable_cells(part[UNPARSABLE], columns)
         unparsable.append(marks.with_columns(pl.col("row") + offset))
         data.append(folder / f"data_{i:05d}.parquet")
@@ -273,8 +287,10 @@ def run(cfg: DatasetConfig, conn: sqlite3.Connection, run_id: int) -> None:
     rows kept, written one CSV at a time. Order: read num_cols, cat_cols
     and label_col of each CSV
     of cfg.path (data.csv_files: one file or a glob pattern, in sorted
-    order) as text, without the header lines a file repeats
-    (data.header_rows), with the provenance columns of cfg.provenance
+    order) as text (UTF-8, a byte that is not read as U+FFFD), without
+    the header lines a file repeats (data.header_rows) and the lines
+    empty on every column read (data.blank_rows), with the provenance
+    columns of cfg.provenance
     when the dataset names them (provenance.read_provenance) ->
     data.read_numbers (num_cols as Float64; a text that is not a number
     becomes null, marked in UNPARSABLE) -> data.count_kinds, and
@@ -306,8 +322,8 @@ def run(cfg: DatasetConfig, conn: sqlite3.Connection, run_id: int) -> None:
     the copies of a row each keep their own: row, the row of
     data.parquet it is a copy of, then the configured keys of
     provenance.KEYS (Categorical, as read, null when empty) and
-    provenance.TIME (Datetime, null when empty or not a time in
-    time_format)).
+    provenance.TIME (Datetime, null when empty or not a time in any
+    format of time_format)).
 
     Logs: clean_summary (one row: n_raw, n_duplicate (copies dropped),
     n_kept, n_classes, n_constant; n_kept = n_raw - n_duplicate; then
@@ -315,7 +331,8 @@ def run(cfg: DatasetConfig, conn: sqlite3.Connection, run_id: int) -> None:
     read, by kind), dropped_columns (column), class_counts (label, n_read: the CSV
     rows read, n_rows: the distinct rows kept), features (column, kind "num"
     | "cat": the kept ones), sources (file, n_read: its rows read,
-    n_header: its repeated header lines dropped; one row per CSV, in
+    n_header: its repeated header lines dropped, n_blank: its blank
+    lines dropped; one row per CSV, in
     reading order), provenance_columns (with cfg.provenance, one row per
     configured key: key, column, n_read (the rows of
     provenance.parquet), n_empty, n_unparsable (times that time_format

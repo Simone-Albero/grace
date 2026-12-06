@@ -59,7 +59,7 @@ provenance:               # optional: where each row comes from (never features,
   dst_ip: Dst IP
   dst_port: Dst Port
   time: Timestamp
-  time_format: "%Y-%m-%d %H:%M:%S%.f"
+  time_format: "%Y-%m-%d %H:%M:%S%.f"  # or a list of formats, tried in order, for files that differ
   time_afternoon_before: 8  # optional: times on 12 hours without AM/PM; an hour under 8 gets 12 hours
 ```
 
@@ -93,7 +93,7 @@ defect touching fewer than about `min_rows` of the rows that build its structure
 
 | stage | what it does | writes |
 |---|---|---|
-| `clean` | reads the CSVs twice in streaming, keeps one copy of each row and counts its copies, finds the rows equal under two labels, drops constant columns | `data.parquet`, `provenance.parquet`, `conflicts.parquet` |
+| `clean` | reads the CSVs twice in streaming (without the header lines a file repeats and its blank lines; a byte that is not UTF-8 is read as U+FFFD), keeps one copy of each row and counts its copies, finds the rows equal under two labels, drops constant columns | `data.parquet`, `provenance.parquet`, `conflicts.parquet` |
 | `prepare` | numbers to sign(x)·log1p(\|x\|), then standardized; categoricals to weighted one-hot | `points.npy` (float32), `points.json` |
 | `cells` | samples each class in two halves, builds its Ward tree on half A, splits while a node holds at least twice the cell size; every other row joins the cell of its nearest row of A | `cells.parquet`, `assignments.parquet`, `cell_tree.parquet` |
 | `quality_report` | finds the nearest row of every class of every row read among all the rows, reads the facts of every row in one pass, counts every cell on its rows of A, of B and on all its rows, merges the cells into regions on A and judges them outside A | `rivals.parquet`, tables in the DB |
@@ -147,8 +147,10 @@ whether a cut is an artefact, the provenance and the domain say.
 ## Results
 
 The dashboard (`make dashboard`) has three tabs for the datasets of `configs/datasets/`. The quality tab shows per
-class the share of rows with each defect, and per region the evidence of each defect; in this tab a "cell" is a
-region. The cells tab shows the tree of each class and a map of its leaves (the stage's cells). The data
+class the share of rows with each defect, and per region the evidence of each defect and every entry as it was tested
+(the counts on half A and on the rows that judge, the share with its interval, the p-values before and after the
+correction, the verdicts); in this tab a "cell" is a region. The cells tab shows the tree of each class and a map of
+its leaves (the stage's cells), sized in rows of A; a class not cut is marked. The data
 tab shows what clean and prepare kept and dropped. Each tab shows the latest successful run and the parameters it
 used.
 

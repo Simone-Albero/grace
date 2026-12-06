@@ -1,0 +1,59 @@
+# TON_IoT network data as originally released, the train_test set: Zeek connection logs with their DNS, SSL and HTTP
+# fields, 211043 rows (50000 normal, 20000 of each attack, 1043 mitm). Not features: src_ip, src_port, dst_ip (read as
+# provenance; dst_port is a feature too, as on the NetFlow v2 releases), label (0/1, tied to type) and the free texts
+# that name the hosts and sites of the testbed (dns_query, ssl_subject, ssl_issuer, http_uri, http_user_agent). "-" is
+# Zeek's unset field: a value of a categorical column, so the columns that write it beside numbers (http_trans_depth,
+# http_version, weird_addl) are categorical, as are the codes (dns_qclass, dns_qtype, dns_rcode, http_status_code).
+name: ton_iot
+path: resources/raw_data/ton/train_test_network.csv
+label_col: type
+
+num_cols:
+  - duration
+  - src_bytes
+  - dst_bytes
+  - missed_bytes
+  - src_pkts
+  - src_ip_bytes
+  - dst_pkts
+  - dst_ip_bytes
+  - http_request_body_len
+  - http_response_body_len
+
+cat_cols:
+  - dst_port  # the service a flow targets: as L4_DST_PORT on the NetFlow v2 releases, a feature (and provenance)
+  - proto
+  - service
+  - conn_state
+  - dns_qclass
+  - dns_qtype
+  - dns_rcode
+  - dns_AA
+  - dns_RD
+  - dns_RA
+  - dns_rejected
+  - ssl_version
+  - ssl_cipher
+  - ssl_resumed
+  - ssl_established
+  - http_trans_depth
+  - http_method
+  - http_version
+  - http_status_code
+  - http_orig_mime_types
+  - http_resp_mime_types
+  - weird_name
+  - weird_addl
+  - weird_notice
+
+provenance:  # where each CSV row comes from, a feature only for the destination port: measured per cell (the train_test
+             #   set has no time)
+  src_ip: src_ip
+  src_port: src_port
+  dst_ip: dst_ip
+  dst_port: dst_port
+
+top_n: 32  # most frequent values of a categorical column with their own one-hot slot; the others share one
+seed: 42
+output_dir: resources/processed/ton_iot
+db_path: resources/processed/grace.db

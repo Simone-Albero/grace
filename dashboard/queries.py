@@ -41,6 +41,7 @@ from sklearn.decomposition import PCA
 from src.config import DatasetConfig
 from src.data import feature_cols
 from src.provenance import KEYS, TIME, concentration
+from src.quality import DEFECTS
 from src.report import Verdicts
 from stages.paths import (
     assignments_file,
@@ -59,11 +60,8 @@ CONFLICT_GROUPS = 10  # most label conflict groups in a region's detail
 HYPERPARAMETERS = {
     "clean": ("significant_digits",),
     "prepare": ("top_n",),
-    "cells": ("min_rows", "max_sample_rows", "seed"),
-    "quality_report": (
-        "tau",
-        "confidence",
-    ),
+    "cells": ("min_rows", "power", "max_sample_rows", "seed"),
+    "quality_report": ("tau", "confidence", "near_copy_digits"),
 }
 
 
@@ -137,13 +135,16 @@ def cells(cfg: DatasetConfig) -> dict[str, Any]:
 
     Returns:
         run; params (_params); stats (the cell_stats row: n_cells,
-        min_rows, max_sample_rows); classes [{class, n_rows, n_read,
-        n_sampled, n_cells}]; cells [{cell, class, n_rows, n_read,
-        n_sampled, region,
-        defects}], region and defects (a list) those of the last
-        quality_report run after this cells run (the defects of its
-        region), null without one; tree [{node, class, parent, depth, cell, n_rows, n_read}] in
-        pre-order per class.
+        min_rows, rows_tau_yes, rows_tau_no, rows_half_yes,
+        rows_half_no, power, max_sample_rows); classes [{class, cut,
+        n_rows, n_read, n_sampled, n_built, n_cells}] (cut 0 for a
+        class not cut, one cell with n_built 0); cells [{cell, class,
+        n_rows, n_read, n_sampled, n_built, region, defects}], region
+        and defects (a list) those of the last quality_report run
+        after this cells run (the defects of its region), null
+        without one; tree [{node, class, parent, depth, cell, n_rows,
+        n_read, n_sampled, n_built}] in pre-order per class (n_built:
+        the rows of half A below the node).
     """
     with closing(_connect(cfg)) as conn:
         run = _latest_run(conn, "cells", cfg)
@@ -242,9 +243,12 @@ def quality_region(cfg: DatasetConfig, region: int) -> dict[str, Any]:
     Returns:
         region (its quality_regions row, as quality's); cells (its
         quality_cells rows, the lists as lists, with the provenance
-        columns when the dataset names some); rivals (the quality_rivals
-        rows of its cells, one per cell and rival class, rival_cells,
-        rival_regions as lists); missing (its
+        columns when the dataset names some); entries (its
+        quality_entries rows, in the order of src.quality.DEFECTS,
+        then by rival class); rivals (the quality_rivals rows of its
+        cells, one per cell and rival class: its rows confused and
+        tied on A and on B, rival_cells and rival_regions as lists);
+        missing (its
         cell_missing rows summed by column and
         kind); n_groups (the label conflict groups with a row in it) and
         conflicts: the CONFLICT_GROUPS of them with the most CSV rows,
@@ -266,6 +270,10 @@ def quality_region(cfg: DatasetConfig, region: int) -> dict[str, Any]:
             raise LookupError(f"no region {region} in quality_regions")
         cells = _cells_of(judged, region)
         rivals = _rivals_of(judged, region)
+        entries = sorted(
+            (e for e in judged.entries if e["region"] == region),
+            key=lambda e: (DEFECTS.index(e["defect"]), e["rival_class"] or ""),
+        )
         missing = [
             {k: v for k, v in m.items() if k != "region"}
             for m in _missing_by_region(conn, run, judged)
@@ -295,6 +303,7 @@ def quality_region(cfg: DatasetConfig, region: int) -> dict[str, Any]:
         **_provenance_of(cfg, own),
         "region": _listed(rows[0]),
         "cells": [_listed(c) for c in cells],
+        "entries": entries,
         "rivals": [_rival_row(r) for r in rivals],
         "missing": missing,
         "n_groups": len(by_group),
@@ -603,8 +612,9 @@ def _logged(
     """Return the verdicts a quality_report run logged, as src.report.judge returned them.
 
     Read from quality_rivals, quality_shortcuts, quality_cells,
-    quality_regions, quality_classes and quality_stats of the run: the
-    stage judged once, at its quality.tau.
+    quality_entries, quality_regions, quality_classes and quality_stats
+    of the run: the stage judged once, at its quality.tau and
+    quality.confidence.
 
     Args:
         cfg: The dataset.
@@ -613,8 +623,9 @@ def _logged(
 
     Raises:
         LookupError: When the cells were cut again after the run, or the
-            run is of an older quality_report (no all_read in
-            quality_cells, no single_feature_cut_with in quality_regions).
+            run is of an older quality_report (no rows_a in
+            quality_cells, no copies_share in quality_regions: the
+            regions were judged on the rows that chose them).
     """
     if _latest_run(conn, "cells", cfg)["id"] > run["id"]:
         raise LookupError("run quality_report again: the cells were cut after it")
@@ -622,8 +633,8 @@ def _logged(
     if key not in _LOGGED:
         cells = _rows(conn, "quality_report", "quality_cells", run)
         regions = _rows(conn, "quality_report", "quality_regions", run)
-        if (cells and "all_read" not in cells[0]) or (
-            regions and "single_feature_cut_with" not in regions[0]
+        if (cells and "rows_a" not in cells[0]) or (
+            regions and "copies_share" not in regions[0]
         ):
             raise LookupError("run quality_report again: it is of an older version")
         if len(_LOGGED) >= 8:
@@ -632,6 +643,7 @@ def _logged(
             rivals=_where(conn, "quality_rivals", run, "1"),
             shortcuts=_where(conn, "quality_shortcuts", run, "1"),
             cells=sorted(cells, key=lambda c: c["cell"]),
+            entries=_where(conn, "quality_entries", run, "1"),
             regions=sorted(regions, key=lambda r: r["region"]),
             classes=_rows(conn, "quality_report", "quality_classes", run),
             stats=_rows(conn, "quality_report", "quality_stats", run)[0],

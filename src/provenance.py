@@ -25,7 +25,7 @@ __all__ = [
     "time_nearness",
 ]
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 import numpy as np
 import polars as pl
@@ -36,7 +36,7 @@ TIME = "time"  # the time of the row
 
 def read_provenance(
     columns: Mapping[str, str],
-    time_format: str | None,
+    time_format: str | Sequence[str] | None,
     afternoon_before: int | None = None,
 ) -> dict[str, pl.Expr]:
     """Return the expressions that read the provenance of rows read as text.
@@ -45,8 +45,10 @@ def read_provenance(
         columns: The configured keys of KEYS and TIME, each with the
             column of the CSV it is read from.
         time_format: The format of the TIME column's text (chrono's
-            strftime, as polars reads it, e.g. "%Y-%m-%d %H:%M:%S%.f");
-            None without TIME.
+            strftime, as polars reads it, e.g. "%Y-%m-%d %H:%M:%S%.f"),
+            or several, tried in order on every time: a time is read by
+            the first that reads it (files of one dataset may write the
+            time in different ways). None without TIME.
         afternoon_before: For a clock of 12 hours written without AM or
             PM, the first hour of the morning the capture holds: a time
             whose hour is under it is of the afternoon, and gets 12
@@ -55,13 +57,16 @@ def read_provenance(
     Returns:
         By key, in the order of columns, the expression of its value: a
         key of KEYS as Categorical text, null when empty; TIME as
-        Datetime("us"), null when empty or not a time in time_format.
+        Datetime("us"), null when empty or not a time in any format of
+        time_format.
     """
     exprs = {}
     for key, column in columns.items():
         if key == TIME:
-            time = pl.col(column).str.to_datetime(
-                time_format, time_unit="us", strict=False
+            formats = [time_format] if isinstance(time_format, str) else time_format
+            time = pl.coalesce(
+                pl.col(column).str.to_datetime(form, time_unit="us", strict=False)
+                for form in formats
             )
             if afternoon_before is not None:
                 late = time.dt.hour() < afternoon_before
